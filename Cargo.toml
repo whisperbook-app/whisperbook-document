@@ -13,6 +13,7 @@ sha2 = "0.10"
 thiserror = "2"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 quick-xml = "0.38"
+unicode-normalization = "0.1.26"
 scraper = "0.24"
 pdf-extract = "0.10"
 

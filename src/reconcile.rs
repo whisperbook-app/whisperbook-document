@@ -110,15 +110,17 @@ pub fn reconcile(
             placements.push(placement);
             continue;
         };
-        if anchor.range.slice(anchor_text)? != anchor.quote || anchor.quote.is_empty() {
-            return Err(Error::invalid(
-                "anchor quote does not match its source range",
-            ));
+        let quoted = anchor.range.slice(anchor_text)?;
+        if anchor.quote.is_empty() {
+            return Err(Error::invalid("anchor quote is empty"));
         }
-        if !anchor_text[..anchor.range.start].ends_with(&anchor.prefix)
+        // Evidence that disagrees with its own source leaves this correction unplaced.
+        if quoted != anchor.quote
+            || !anchor_text[..anchor.range.start].ends_with(&anchor.prefix)
             || !anchor_text[anchor.range.end..].starts_with(&anchor.suffix)
         {
-            return Err(Error::invalid("anchor context does not match its source"));
+            placements.push(placement);
+            continue;
         }
         if same {
             let raw_blocks: HashMap<_, _> = raw.blocks.iter().map(|b| (&b.block_id, b)).collect();
@@ -141,17 +143,44 @@ pub fn reconcile(
             }
             attach(&mut placement, coalesce(segments));
         } else {
-            // A changed source requires exact quote evidence. Repeated evidence stays ambiguous.
-            let mut candidates = Vec::new();
+            // A changed source requires normalised quote evidence. Repeated evidence stays ambiguous.
+            let quotes = quote_variants(&anchor.quote);
+            let prefixes = quote_variants(&anchor.prefix);
+            let suffixes = quote_variants(&anchor.suffix);
+            let mut candidates: Vec<(PlacementSegment, bool)> = Vec::new();
             for b in &reading.blocks {
-                for (start, _) in b.text.match_indices(&anchor.quote) {
-                    let end = start + anchor.quote.len();
-                    let context = b.text[..start].ends_with(&anchor.prefix)
-                        && b.text[end..].starts_with(&anchor.suffix);
+                let (norm, map) = normalise(&b.text);
+                let mut found: Vec<(usize, usize, usize, usize)> = Vec::new();
+                for q in &quotes {
+                    let q = normalise(q).0;
+                    let q = q.trim();
+                    if q.is_empty() {
+                        continue;
+                    }
+                    for (start, _) in norm.match_indices(q) {
+                        let end = start + q.len();
+                        let i = map.partition_point(|m| m.0 < start);
+                        let j = map.partition_point(|m| m.0 < end);
+                        if i < j {
+                            found.push((map[i].1, map[j - 1].2, start, end));
+                        }
+                    }
+                }
+                found.sort_unstable();
+                found.dedup_by_key(|f| (f.0, f.1));
+                for (os, oe, ns, ne) in found {
+                    let before = norm[..ns].trim_end();
+                    let after = norm[ne..].trim_start();
+                    let context = prefixes
+                        .iter()
+                        .any(|p| before.ends_with(normalise(p).0.trim()))
+                        && suffixes
+                            .iter()
+                            .any(|p| after.starts_with(normalise(p).0.trim()));
                     candidates.push((
                         PlacementSegment {
                             block_id: b.block_id.clone(),
-                            range: ByteRange { start, end },
+                            range: ByteRange { start: os, end: oe },
                         },
                         context,
                     ));
@@ -210,6 +239,122 @@ fn coalesce(segments: Vec<PlacementSegment>) -> Vec<PlacementSegment> {
             continue;
         }
         out.push(s);
+    }
+    out
+}
+/// Normalise for comparison: NFC per starter cluster, whitespace runs to one
+/// space, typographic quotes folded, soft hyphens dropped. The map holds
+/// `(normalised_start, original_start, original_end)` per normalised char so
+/// matches convert back to exact original byte ranges on cluster boundaries.
+fn normalise(s: &str) -> (String, Vec<(usize, usize, usize)>) {
+    use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
+    fn flush(
+        chunk: &mut String,
+        span: (usize, usize),
+        out: &mut String,
+        map: &mut Vec<(usize, usize, usize)>,
+    ) {
+        for c in chunk.nfc() {
+            map.push((out.len(), span.0, span.1));
+            out.push(c);
+        }
+        chunk.clear();
+    }
+    let mut out = String::new();
+    let mut map: Vec<(usize, usize, usize)> = Vec::new();
+    let mut chunk = String::new();
+    let mut span = (0, 0);
+    let mut in_ws = false;
+    for (i, c) in s.char_indices() {
+        let end = i + c.len_utf8();
+        if c == '\u{00ad}' {
+            continue;
+        }
+        if c.is_whitespace() {
+            flush(&mut chunk, span, &mut out, &mut map);
+            if in_ws {
+                map.last_mut().unwrap().2 = end;
+            } else {
+                map.push((out.len(), i, end));
+                out.push(' ');
+                in_ws = true;
+            }
+            continue;
+        }
+        in_ws = false;
+        let c = match c {
+            '\u{2018}' | '\u{2019}' | '\u{201b}' | '\u{02bc}' | '\u{2032}' => '\'',
+            '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{00ab}' | '\u{00bb}' => '"',
+            c => c,
+        };
+        if chunk.is_empty() {
+            span.0 = i;
+        } else if canonical_combining_class(c) == 0 {
+            flush(&mut chunk, span, &mut out, &mut map);
+            span.0 = i;
+        }
+        chunk.push(c);
+        span.1 = end;
+    }
+    flush(&mut chunk, span, &mut out, &mut map);
+    (out, map)
+}
+/// A line-end hyphen between letters is repaired by this module either by
+/// dropping the hyphen or by keeping it without the break. Try both, plus the
+/// plain whitespace-collapsed form.
+fn quote_variants(q: &str) -> Vec<String> {
+    let chars: Vec<char> = q.chars().collect();
+    let mut sites = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        if matches!(c, '-' | '\u{2010}' | '\u{2011}') && i > 0 && chars[i - 1].is_alphabetic() {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j > i + 1
+                && j < chars.len()
+                && chars[j].is_alphabetic()
+                && chars[i + 1..j]
+                    .iter()
+                    .any(|c| matches!(c, '\n' | '\u{000c}'))
+            {
+                sites.push((i, j));
+            }
+        }
+    }
+    let mut out = vec![q.to_string()];
+    if sites.is_empty() {
+        return out;
+    }
+    // 0 = collapse only, 1 = drop hyphen and break, 2 = keep hyphen, drop break.
+    let rebuild = |choices: &dyn Fn(usize) -> u8| {
+        let mut s = String::new();
+        let mut i = 0;
+        let mut k = 0;
+        while i < chars.len() {
+            if k < sites.len() && sites[k].0 == i {
+                match choices(k) {
+                    1 => {}
+                    2 => s.push(chars[i]),
+                    _ => s.extend(&chars[i..sites[k].1]),
+                }
+                i = sites[k].1;
+                k += 1;
+            } else {
+                s.push(chars[i]);
+                i += 1;
+            }
+        }
+        s
+    };
+    if sites.len() <= 3 {
+        for n in 1..3usize.pow(sites.len() as u32) {
+            let v = rebuild(&|k| ((n / 3usize.pow(k as u32)) % 3) as u8);
+            out.push(v);
+        }
+    } else {
+        out.push(rebuild(&|_| 1));
+        out.push(rebuild(&|_| 2));
     }
     out
 }

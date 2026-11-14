@@ -864,3 +864,227 @@ fn furniture_only_document_keeps_all_retained_blocks_addressable() {
     assert!(book.blocks.iter().all(|b| b.role == "furniture"));
     assert_complete_chapter_order(&book);
 }
+fn quoted(
+    snapshot: &ArtifactRef,
+    id: &str,
+    text: &str,
+    quote: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Correction {
+    let start = text.find(quote).unwrap();
+    Correction {
+        correction_id: id.into(),
+        logical_target_id: "accepted-host-id".into(),
+        kind: "role".into(),
+        value: "dialogue".into(),
+        made_at: "2026-11-14T00:00:00Z".into(),
+        anchor: Anchor {
+            source_snapshot: snapshot.clone(),
+            range: ByteRange {
+                start,
+                end: start + quote.len(),
+            },
+            quote: quote.into(),
+            prefix: prefix.into(),
+            suffix: suffix.into(),
+        },
+    }
+}
+fn batch(cs: Vec<Correction>) -> Corrections {
+    Corrections {
+        schema_id: "whisperbook.corrections".into(),
+        schema_version: 1,
+        corrections: cs,
+    }
+}
+/// Old extraction `old` holds the quote; the new extraction `new` must re-attach it
+/// to exactly `expected` in some reading block.
+fn reattach(old: &str, new: &str, quote: &str, expected: &str, lang: &str) {
+    let mut f = Fixture::new();
+    let (s, _, prev) = f.pipeline(old, lang);
+    let (_, _, cur) = f.pipeline(new, lang);
+    let c = batch(vec![quoted(&s, "c1", old, quote, "", "")]);
+    let r = f.reconcile(&cur, &c, Some(&prev));
+    let p = &r.placements[0];
+    assert_eq!(p.status, "attached", "{p:?}");
+    let book: ReadingBook = f.value(&cur);
+    let b = book
+        .blocks
+        .iter()
+        .find(|b| Some(&b.block_id) == p.block_id.as_ref())
+        .unwrap();
+    assert_eq!(p.range.as_ref().unwrap().slice(&b.text).unwrap(), expected);
+}
+#[test]
+fn changed_source_quotes_match_across_unicode_form_space_apostrophe_and_hyphen() {
+    // NFC versus NFD, French and English.
+    reattach(
+        "Le caf\u{e9} ferme.",
+        "Le cafe\u{301} ferme.",
+        "caf\u{e9}",
+        "cafe\u{301}",
+        "fr",
+    );
+    reattach(
+        "Le cafe\u{301} ferme.",
+        "Le caf\u{e9} ferme.",
+        "cafe\u{301}",
+        "caf\u{e9}",
+        "fr",
+    );
+    reattach(
+        "The na\u{ef}ve r\u{e9}sum\u{e9} arrived.",
+        "The nai\u{308}ve re\u{301}sume\u{301} arrived.",
+        "r\u{e9}sum\u{e9}",
+        "re\u{301}sume\u{301}",
+        "en",
+    );
+    // Non-breaking space before French punctuation.
+    reattach(
+        "Vraiment ? Oui.",
+        "Vraiment\u{a0}? Oui.",
+        "Vraiment ?",
+        "Vraiment\u{a0}?",
+        "fr",
+    );
+    reattach(
+        "Vraiment\u{202f}! Oui.",
+        "Vraiment ! Oui.",
+        "Vraiment\u{202f}!",
+        "Vraiment !",
+        "fr",
+    );
+    // Typographic apostrophe.
+    reattach(
+        "C\u{2019}est l\u{2019}h\u{f4}tel.",
+        "C'est l'h\u{f4}tel.",
+        "C\u{2019}est",
+        "C'est",
+        "fr",
+    );
+    reattach(
+        "It's done.",
+        "It\u{2019}s done.",
+        "It's done",
+        "It\u{2019}s done",
+        "en",
+    );
+    // Line-end hyphen in the old extraction, dropped and kept forms.
+    reattach(
+        "Un dévelop-\npement utile.",
+        "Un développement utile.",
+        "dévelop-\npement",
+        "développement",
+        "fr",
+    );
+    reattach(
+        "The inter-\nnational fair opens.",
+        "The international fair opens.",
+        "inter-\nnational",
+        "international",
+        "en",
+    );
+    reattach(
+        "A bien-\nêtre rule.\n\nZ.",
+        "A bien-être rule.\n\nZ.",
+        "bien-\nêtre",
+        "bien-être",
+        "fr",
+    );
+}
+#[test]
+fn changed_source_normalised_ambiguity_and_unplaced_are_preserved() {
+    let mut f = Fixture::new();
+    let old = "Il dit : voil\u{e0}.";
+    let (s, _, prev) = f.pipeline(old, "fr");
+    let (_, _, cur) = f.pipeline(
+        "Il dit\u{a0}: voila.\n\nIl dit :\u{a0}voil\u{e0}.\n\nIl dit : voil\u{e0}.",
+        "fr",
+    );
+    let c = batch(vec![quoted(&s, "amb", old, "dit : voil\u{e0}", "", "")]);
+    let r = f.reconcile(&cur, &c, Some(&prev));
+    assert_eq!(r.placements[0].status, "ambiguous");
+    assert!(r.placements[0].range.is_none());
+    assert_eq!(r.placements[0].candidates.as_ref().unwrap().len(), 2);
+    // Different word: normalisation must not invent a match.
+    let c = batch(vec![quoted(&s, "un", old, "voil\u{e0}", "", "")]);
+    let (_, _, other) = f.pipeline("Il dit : voila.", "fr");
+    let r = f.reconcile(&other, &c, Some(&prev));
+    assert_eq!(r.placements[0].status, "unplaced");
+}
+#[test]
+fn parser_swap_reattaches_several_corrections_to_exact_byte_ranges() {
+    let mut f = Fixture::new();
+    let old = "Chapitre 1\n\nElle dit\u{a0}: « C\u{2019}est l\u{2019}\u{e9}t\u{e9} ! »\n\nLe caf\u{e9} ouvre.\n\nUn dévelop-\npement utile.";
+    let new = "Chapitre 1\n\nElle   dit : \"C'est l'e\u{301}te\u{301} !\"   Le cafe\u{301}\nouvre.\n\n\nUn développement   utile.";
+    let (s, _, prev) = f.pipeline(old, "fr");
+    let (_, _, cur) = f.pipeline(new, "fr");
+    let c = batch(vec![
+        quoted(&s, "a", old, "C\u{2019}est l\u{2019}\u{e9}t\u{e9}", "", ""),
+        quoted(&s, "b", old, "Le caf\u{e9} ouvre", "", ""),
+        quoted(&s, "c", old, "dévelop-\npement utile", "Un ", ""),
+    ]);
+    let r = f.reconcile(&cur, &c, Some(&prev));
+    let book: ReadingBook = f.value(&cur);
+    let want = [
+        "C'est l'e\u{301}te\u{301}",
+        "Le cafe\u{301}\nouvre",
+        "développement   utile",
+    ];
+    for (p, w) in r.placements.iter().zip(want) {
+        assert_eq!(p.status, "attached", "{p:?}");
+        let b = book
+            .blocks
+            .iter()
+            .find(|b| Some(&b.block_id) == p.block_id.as_ref())
+            .unwrap();
+        let got = p.range.as_ref().unwrap().slice(&b.text).unwrap();
+        assert_eq!(
+            got.split_whitespace().collect::<Vec<_>>(),
+            w.split_whitespace().collect::<Vec<_>>()
+        );
+    }
+}
+#[test]
+fn same_source_mismatch_is_unplaced_without_aborting_other_corrections() {
+    let mut f = Fixture::new();
+    let text = "Alpha beta.\n\nGamma delta.";
+    let (s, _, reading) = f.pipeline(text, "en");
+    let good = quoted(&s, "good", text, "Gamma", "", "");
+    let mut bad_quote = quoted(&s, "badq", text, "Alpha", "", "");
+    bad_quote.anchor.quote = "Alphx".into();
+    let mut bad_ctx = quoted(&s, "badc", text, "beta", "", "");
+    bad_ctx.anchor.prefix = "zzz".into();
+    let r = f.reconcile(&reading, &batch(vec![bad_quote, good, bad_ctx]), None);
+    let st: Vec<_> = r.placements.iter().map(|p| p.status.as_str()).collect();
+    assert_eq!(st, ["unplaced", "attached", "unplaced"]);
+    assert!(r.placements[0].range.is_none() && r.placements[0].block_id.is_none());
+    // Impossible ranges and empty quotes stay call-level errors.
+    let mut oob = quoted(&s, "oob", text, "Alpha", "", "");
+    oob.anchor.range.end = text.len() + 5;
+    let mut empty = quoted(&s, "emp", text, "Alpha", "", "");
+    empty.anchor.quote.clear();
+    empty.anchor.range.end = empty.anchor.range.start;
+    for c in [oob, empty] {
+        let cref = f
+            .store()
+            .write_json("whisperbook.corrections", &batch(vec![c]))
+            .unwrap();
+        f.refs.push(cref.clone());
+        let i = Invocation {
+            execution_id: "e".into(),
+            attempt_id: "a".into(),
+            request: Request {
+                operation_id: "document.reconcile".into(),
+                operation_version: 1,
+                payload: json!({"reading_book":reading,"corrections":cref}),
+                input_artifacts: f.refs.clone(),
+                required_features: vec![],
+                execution_profile: profile(),
+            },
+        };
+        let events = whisperbook_document::execute(&i, f.dir.path());
+        assert_eq!(events.last().unwrap().event_type, "failed", "{events:?}");
+    }
+}

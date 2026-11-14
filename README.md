@@ -50,8 +50,14 @@ returns an allocated UTF-8 JSONL string, released by `wb_document_free`.
 - `document.reconcile`: validates source anchors and context, maps stable source
   ranges through split/merged reading blocks, and returns multiple placement
   segments when needed. With explicitly granted `previous_reading_book`, changed
-  source exact quotes can reanchor; repeated matches remain ambiguous. Corrections
-  are placement proposals and are never applied to text or host logical IDs.
+  source quotes can reanchor by normalised comparison (NFC, collapsed whitespace
+  including non-breaking spaces, folded typographic quotes, line-end hyphen
+  splits); repeated matches remain ambiguous. A quote or context that does not
+  match its own in-bounds range yields a per-correction `unplaced` placement;
+  out-of-bounds or non-boundary ranges and an empty quote remain `invalid_input`.
+  Known limits: Hangul jamo that compose across cluster boundaries are not
+  normalised, and a hyphen split present only in the new reading text is not
+  rejoined. Corrections are placement proposals and are never applied to text or host logical IDs.
 
 ## Integrity and bounds
 
