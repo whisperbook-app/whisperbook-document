@@ -42,6 +42,10 @@ with tempfile.TemporaryDirectory() as store:
                 if ref["media_type"] == "application/json":
                     value = json.loads((Path(store) / "objects" / ref["sha256"]).read_bytes())
                     check("artifacts/" + ref["schema_id"].split(".")[-1] + ".schema.json", value)
+                    if ref["schema_id"] == "whisperbook.reading_book":
+                        assigned = [block_id for chapter in value["chapters"] for block_id in chapter["block_ids"]]
+                        assert assigned == [block["block_id"] for block in value["blocks"]]
+                        assert len(set(assigned)) == len(assigned)
         assert events[-1]["type"] == "completed", events
         return events[-1]["result"]["output_refs"][-1]
 

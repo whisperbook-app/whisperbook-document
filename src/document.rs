@@ -625,11 +625,17 @@ fn remove_soft_hyphens(blocks: &mut [ReadingBlock], maps: &mut Vec<MapSegment>) 
         }
     }
 }
-/// Chapter membership follows the prepared reading order. Headings stay in the
-/// reading book and in their chapter so consumers can choose whether to narrate them.
+/// Every retained block is addressable in chapter order, including furniture.
+/// Leading furniture joins the first content chapter without creating an extra
+/// chapter; narration inclusion is a host decision, separate from membership.
 fn chapter_structure(blocks: &[ReadingBlock]) -> Vec<Chapter> {
     let mut chapters: Vec<Chapter> = Vec::new();
-    for block in blocks.iter().filter(|b| b.role != "furniture") {
+    let mut leading_furniture = Vec::new();
+    for block in blocks {
+        if chapters.is_empty() && block.role == "furniture" {
+            leading_furniture.push(block.block_id.clone());
+            continue;
+        }
         if chapters.is_empty() || block.role == "heading" {
             chapters.push(Chapter {
                 chapter_id: format!("chapter-{}", chapters.len() + 1),
@@ -642,7 +648,7 @@ fn chapter_structure(blocks: &[ReadingBlock]) -> Vec<Chapter> {
                 } else {
                     "Document".into()
                 },
-                block_ids: Vec::new(),
+                block_ids: std::mem::take(&mut leading_furniture),
             });
         }
         chapters
@@ -655,7 +661,7 @@ fn chapter_structure(blocks: &[ReadingBlock]) -> Vec<Chapter> {
         chapters.push(Chapter {
             chapter_id: "chapter-1".into(),
             title: "Document".into(),
-            block_ids: Vec::new(),
+            block_ids: leading_furniture,
         });
     }
     chapters

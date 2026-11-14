@@ -35,8 +35,11 @@ returns an allocated UTF-8 JSONL string, released by `wb_document_free`.
   units retain archive member paths; PDF units retain page numbers. Non-plain
   extraction reports partial coverage because images, visual layout and HTML
   boilerplate are not represented in the text.
-- `document.prepare`: retains all raw data and furniture blocks, excludes furniture
-  from chapter flow, preserves explicit HTML headings and notes, proposes plain-text
+- `document.prepare`: retains all raw data and assigns every retained block,
+  including furniture, exactly once in ordered chapter membership so hosts can
+  address inclusion corrections. Leading furniture belongs to the first content
+  chapter; furniture alone has one `Document` chapter. Narration inclusion remains
+  a host decision. Preparation preserves explicit HTML headings and notes, proposes plain-text
   dialogue/heading roles, splits a flat chapter list at retained headings, joins
   wrapped lines and
   cross-page continuations, removes explicit soft hyphens, and removes hard line

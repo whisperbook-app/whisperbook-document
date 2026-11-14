@@ -164,11 +164,7 @@ fn furniture_is_retained_and_restorable() {
             .count(),
         2
     );
-    assert!(!book.chapters[0].block_ids.iter().any(|id| {
-        book.blocks
-            .iter()
-            .any(|b| &b.block_id == id && b.role == "furniture")
-    }));
+    assert_complete_chapter_order(&book);
     let original: RawBook = f.value(&raw);
     assert!(original.blocks.iter().any(|b| b.text == "12"));
 }
@@ -440,11 +436,7 @@ fn english_and_french_text_chapters_preserve_order_roles_and_maps() {
                 .iter()
                 .flat_map(|c| &c.block_ids)
                 .collect::<Vec<_>>(),
-            book.blocks
-                .iter()
-                .filter(|b| b.role != "furniture")
-                .map(|b| &b.block_id)
-                .collect::<Vec<_>>()
+            book.blocks.iter().map(|b| &b.block_id).collect::<Vec<_>>()
         );
         for map in &book.source_map {
             let b = book
@@ -606,16 +598,7 @@ fn authored_binary_epubs_keep_semantic_chapters_notes_tables_and_exact_source() 
                 .iter()
                 .any(|b| b.role.as_deref() == Some("furniture") && b.text == "2026 2")
         );
-        assert!(
-            reading
-                .chapters
-                .iter()
-                .flat_map(|c| &c.block_ids)
-                .all(|id| reading
-                    .blocks
-                    .iter()
-                    .any(|b| &b.block_id == id && b.role != "furniture"))
-        );
+        assert_complete_chapter_order(&reading);
         assert_eq!(
             raw.source_units[1].path.as_deref(),
             Some("OPS/text/chapter one.xhtml")
@@ -660,6 +643,20 @@ fn authored_binary_pdfs_join_across_furniture_with_reversible_utf8_maps() {
         let reading: ReadingBook = f.value(&reading_ref);
         assert_eq!(raw.source_units.len(), 2);
         assert_eq!(reading.chapters.len(), 2, "{:?}", reading.blocks);
+        assert_complete_chapter_order(&reading);
+        let expected_titles = if lang == "fr" {
+            ["Chapitre 1", "Chapitre 2"]
+        } else {
+            ["Chapter 1", "Chapter 2"]
+        };
+        assert_eq!(
+            reading
+                .chapters
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            expected_titles
+        );
         let b = reading.blocks.iter().find(|b| b.text == expected).unwrap();
         assert_eq!(b.source_ranges.len(), 2);
         assert_eq!(
@@ -832,4 +829,38 @@ fn html_snapshot_links_and_image_only_pdf_have_explicit_interface_results() {
     assert!(failed.error.as_ref().unwrap().message.contains("OCR"));
     let snapshot: SourceSnapshot = f.value(&source);
     assert_eq!(f.store().read(&snapshot.content).unwrap(), bytes);
+}
+
+fn assert_complete_chapter_order(book: &ReadingBook) {
+    let assigned = book
+        .chapters
+        .iter()
+        .flat_map(|c| &c.block_ids)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        assigned,
+        book.blocks.iter().map(|b| &b.block_id).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        assigned
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        book.blocks.len()
+    );
+}
+
+#[test]
+fn furniture_only_document_keeps_all_retained_blocks_addressable() {
+    let mut f = Fixture::new();
+    let (_, _, reading) = f.binary_pipeline(
+        b"<nav><p>Table of contents</p><p>Chapter one</p></nav>",
+        "text/html",
+        "en",
+    );
+    let book: ReadingBook = f.value(&reading);
+    assert_eq!(book.chapters.len(), 1);
+    assert_eq!(book.chapters[0].title, "Document");
+    assert!(book.blocks.iter().all(|b| b.role == "furniture"));
+    assert_complete_chapter_order(&book);
 }
