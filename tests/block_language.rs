@@ -826,3 +826,146 @@ fn copy_objects(from: &Path, to: &Path) {
         std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
     }
 }
+
+fn profile_of(entry: &Value) -> Profile {
+    Profile {
+        profile_id: entry["profile_id"].as_str().unwrap().into(),
+        adapter_id: entry["adapter_id"].as_str().unwrap().into(),
+        adapter_version: entry["adapter_version"].as_str().unwrap().into(),
+        model_assets: vec![],
+        settings: Default::default(),
+    }
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `describe` and `run` share one source: for every operation, both entries, and every
+/// feature, a request is refused as unsupported exactly when the entry does not list it.
+#[test]
+fn describe_and_run_agree_on_features_for_every_operation_and_entry() {
+    let described = whisperbook_document::describe();
+    let dir = tempfile::tempdir().unwrap();
+    let candidates = [
+        "document.capture.artifact",
+        "document.epub.spine",
+        "document.pdf.text",
+        "document.html.snapshot",
+        "document.source_map",
+        FEATURE,
+        "grants.dereferenced.v1",
+        "reading.block_language.v2",
+        "future.semantic_transform",
+    ];
+    for operation in described["operations"].as_array().unwrap() {
+        let id = operation["operation_id"].as_str().unwrap();
+        let operation_features = strings(&operation["features"]);
+        let entries = operation["profiles"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{id}");
+        assert_eq!(
+            entries[0]["adapter_version"],
+            env!("CARGO_PKG_VERSION"),
+            "{id}: current entry first"
+        );
+        assert_eq!(entries[1]["adapter_version"], PRIOR_VERSION, "{id}");
+        assert_eq!(
+            strings(&entries[0]["features"]),
+            operation_features,
+            "{id}: current entry honours the operation features"
+        );
+        for entry in entries {
+            let listed = strings(&entry["features"]);
+            assert!(
+                listed.iter().all(|f| operation_features.contains(f)),
+                "{id}"
+            );
+            assert_eq!(strings(&entry["languages"]), ["en", "fr"], "{id}");
+            let prior = entry["adapter_version"] == PRIOR_VERSION;
+            for feature in candidates {
+                if feature == FEATURE {
+                    assert_eq!(
+                        listed.iter().any(|f| f == feature),
+                        id == "document.prepare" && !prior,
+                        "{id} {entry}"
+                    );
+                }
+                let invocation = Invocation {
+                    execution_id: "e".into(),
+                    attempt_id: "a".into(),
+                    request: Request {
+                        operation_id: id.into(),
+                        operation_version: 1,
+                        payload: json!({}),
+                        input_artifacts: vec![],
+                        required_features: vec![feature.into()],
+                        execution_profile: profile_of(entry),
+                    },
+                };
+                let events = execute(&invocation, dir.path());
+                let code = &events.last().unwrap().error.as_ref().unwrap().code;
+                // An honoured feature gets past negotiation and fails later on the empty
+                // payload; an unlisted one is refused as unsupported.
+                assert_eq!(
+                    code == "unsupported",
+                    !listed.iter().any(|f| f == feature),
+                    "{id} {} {feature}: {code}",
+                    entry["adapter_version"]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn artifact_version_the_reader_does_not_advertise_is_unsupported_before_bytes_are_read() {
+    let absent = |schema: &str, version: u32| ArtifactRef {
+        schema_id: format!("whisperbook.{schema}"),
+        schema_version: version,
+        sha256: "0".repeat(64),
+        media_type: "application/json".into(),
+        byte_length: 1,
+    };
+    for version in [PRIOR_VERSION, env!("CARGO_PKG_VERSION")] {
+        let mut pipeline = Pipeline::pinned_to(version);
+        let cases = [
+            (
+                "document.extract",
+                json!({"source_snapshot": absent("source_snapshot", 2)}),
+            ),
+            (
+                "document.prepare",
+                json!({"raw_book": absent("raw_book", 2), "language": "fr"}),
+            ),
+            (
+                "document.prepare",
+                json!({"raw_book": absent("raw_book", 3), "language": "fr"}),
+            ),
+            (
+                "document.reconcile",
+                json!({"reading_book": absent("reading_book", 3), "corrections": absent("corrections", 1)}),
+            ),
+            (
+                "document.reconcile",
+                json!({"reading_book": absent("reading_book", 1), "corrections": absent("corrections", 2)}),
+            ),
+            (
+                "document.reconcile",
+                json!({"reading_book": absent("reading_book", 1), "corrections": absent("corrections", 1),
+                       "previous_reading_book": absent("reading_book", 4)}),
+            ),
+        ];
+        for (operation, payload) in cases {
+            assert_eq!(
+                pipeline.step(operation, payload.clone(), &[]).unwrap_err(),
+                "unsupported",
+                "{operation} {payload}"
+            );
+        }
+    }
+}

@@ -244,18 +244,24 @@ impl Store {
     }
 }
 pub fn validate_ref(r: &ArtifactRef) -> Result<()> {
-    // Structural check only. Version 2 exists for exactly one artifact, the block-language
-    // reading_book; which versions an operation understands is decided by `Store::json`.
-    let known_version = r.schema_version == 1
-        || (r.schema_version == 2 && r.schema_id == "whisperbook.reading_book");
-    if !known_version
-        || r.sha256.len() != 64
+    // Structural check first. Which versions an operation understands is decided by the
+    // operation's advertised inputs and by `Store::json`; a version no reader here knows
+    // (anything but 1, or 2 for the block-language reading_book) is unsupported, not malformed.
+    if r.sha256.len() != 64
         || !r
             .sha256
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(Error::invalid("invalid artifact reference"));
+    }
+    let known_version = r.schema_version == 1
+        || (r.schema_version == 2 && r.schema_id == "whisperbook.reading_book");
+    if !known_version {
+        return Err(Error::new(
+            "unsupported_version",
+            "artifact schema version is not supported",
+        ));
     }
     if r.byte_length > MAX_BYTES as u64 {
         return Err(Error::limit("artifact exceeds 32 MiB"));
