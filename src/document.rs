@@ -1,0 +1,601 @@
+use crate::{
+    Error, Result, extract,
+    protocol::{ArtifactRef, ByteRange, Coverage},
+    store::{Store, digest},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSnapshot {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub source_name: String,
+    pub media_type: String,
+    pub language: String,
+    pub content: ArtifactRef,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawBlock {
+    pub block_id: String,
+    pub text: String,
+    pub source_range: ByteRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceUnit {
+    pub source_id: String,
+    pub range: ByteRange,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawBook {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub source_snapshot: ArtifactRef,
+    pub source_text: ArtifactRef,
+    #[serde(default)]
+    pub source_units: Vec<SourceUnit>,
+    pub blocks: Vec<RawBlock>,
+    pub language: String,
+    pub coverage: Coverage,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadingBlock {
+    pub block_id: String,
+    pub text: String,
+    pub role: String,
+    pub source_ranges: Vec<ByteRange>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chapter {
+    pub chapter_id: String,
+    pub title: String,
+    pub block_ids: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapSegment {
+    pub block_id: String,
+    pub reading_range: ByteRange,
+    pub raw_block_id: String,
+    pub raw_range: ByteRange,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadingBook {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub raw_book: ArtifactRef,
+    pub language: String,
+    pub chapters: Vec<Chapter>,
+    pub blocks: Vec<ReadingBlock>,
+    pub source_map: Vec<MapSegment>,
+    pub coverage: Coverage,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Anchor {
+    pub source_snapshot: ArtifactRef,
+    pub range: ByteRange,
+    pub quote: String,
+    pub prefix: String,
+    pub suffix: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Correction {
+    pub correction_id: String,
+    pub logical_target_id: String,
+    pub kind: String,
+    pub value: String,
+    pub anchor: Anchor,
+    pub made_at: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Corrections {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub corrections: Vec<Correction>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    pub correction_id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<ByteRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<PlacementSegment>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<PlacementSegment>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementSegment {
+    pub block_id: String,
+    pub range: ByteRange,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reconciliation {
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub reading_book: ArtifactRef,
+    pub corrections: ArtifactRef,
+    pub placements: Vec<Placement>,
+}
+pub fn capture(
+    store: &Store,
+    bytes: &[u8],
+    media: &str,
+    name: &str,
+    language: &str,
+) -> Result<Vec<ArtifactRef>> {
+    validate_language(language)?;
+    if !matches!(
+        media,
+        "text/plain"
+            | "text/html"
+            | "application/xhtml+xml"
+            | "application/epub+zip"
+            | "application/pdf"
+    ) {
+        return Err(Error::new(
+            "unsupported_format",
+            "capture media type is unsupported",
+        ));
+    }
+    if name.len() > 4096 {
+        return Err(Error::limit("source_name exceeds 4096 bytes"));
+    }
+    if matches!(media, "text/plain" | "text/html" | "application/xhtml+xml") {
+        std::str::from_utf8(bytes).map_err(|_| Error::invalid("text capture must be UTF-8"))?;
+    }
+    let content = store.write("whisperbook.source_bytes", media, bytes)?;
+    let source = SourceSnapshot {
+        schema_id: "whisperbook.source_snapshot".into(),
+        schema_version: 1,
+        source_name: name.into(),
+        media_type: media.into(),
+        language: language.into(),
+        content: content.clone(),
+    };
+    Ok(vec![
+        content,
+        store.write_json("whisperbook.source_snapshot", &source)?,
+    ])
+}
+pub fn extract_book(store: &Store, source_ref: &ArtifactRef) -> Result<Vec<ArtifactRef>> {
+    let source: SourceSnapshot = store.json(source_ref, "whisperbook.source_snapshot")?;
+    validate_language(&source.language)?;
+    if source.content.media_type != source.media_type {
+        return Err(Error::invalid("snapshot media differs from content"));
+    }
+    let bytes = store.read(&source.content)?;
+    let units = extract::extract(&bytes, &source.media_type)?;
+    let mut text = String::new();
+    let mut source_units = Vec::new();
+    for unit in units {
+        if !text.is_empty() {
+            text.push('\u{000c}');
+        }
+        let start = text.len();
+        text.push_str(&unit.text);
+        source_units.push(SourceUnit {
+            source_id: unit.source_id,
+            range: ByteRange {
+                start,
+                end: text.len(),
+            },
+            page: unit.page,
+            path: unit.path,
+        });
+    }
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    for (index, c) in text.char_indices() {
+        if c == '\n' || c == '\u{000c}' {
+            if index > start {
+                blocks.push(raw_block(&text, start, index));
+            }
+            start = index + c.len_utf8();
+        }
+    }
+    if start < text.len() {
+        blocks.push(raw_block(&text, start, text.len()));
+    }
+    for b in &mut blocks {
+        b.source_id = source_units
+            .iter()
+            .find(|u| b.source_range.start >= u.range.start && b.source_range.end <= u.range.end)
+            .map(|u| u.source_id.clone());
+    }
+    if blocks.len() > 100000 {
+        return Err(Error::limit("extracted block count exceeds 100000"));
+    }
+    let source_text = store.write("whisperbook.source_bytes", "text/plain", text.as_bytes())?;
+    let coverage = if source.media_type == "text/plain" {
+        Coverage::complete()
+    } else {
+        Coverage::partial()
+    };
+    let raw = RawBook {
+        schema_id: "whisperbook.raw_book".into(),
+        schema_version: 1,
+        source_snapshot: source_ref.clone(),
+        source_text: source_text.clone(),
+        source_units,
+        blocks,
+        language: source.language,
+        coverage,
+    };
+    Ok(vec![
+        source_text,
+        store.write_json("whisperbook.raw_book", &raw)?,
+    ])
+}
+fn raw_block(text: &str, start: usize, end: usize) -> RawBlock {
+    RawBlock {
+        block_id: format!(
+            "raw-{}-{}",
+            start,
+            &digest(&text.as_bytes()[start..end])[..12]
+        ),
+        text: text[start..end].into(),
+        source_range: ByteRange { start, end },
+        source_id: None,
+        role: None,
+    }
+}
+pub fn validate_raw(store: &Store, raw: &RawBook) -> Result<String> {
+    if raw.source_text.schema_id != "whisperbook.source_bytes"
+        || raw.source_text.media_type != "text/plain"
+    {
+        return Err(Error::invalid(
+            "raw source_text must be source_bytes text/plain",
+        ));
+    }
+    let snapshot: SourceSnapshot =
+        store.json(&raw.source_snapshot, "whisperbook.source_snapshot")?;
+    if snapshot.language != raw.language {
+        return Err(Error::invalid("raw language differs from snapshot"));
+    }
+    let bytes = store.read(&raw.source_text)?;
+    let text = String::from_utf8(bytes).map_err(|_| Error::invalid("source_text is not UTF-8"))?;
+    let mut ids = HashSet::new();
+    let mut end = 0;
+    for b in &raw.blocks {
+        if !ids.insert(&b.block_id)
+            || b.source_range.start < end
+            || b.source_range.slice(&text)? != b.text
+        {
+            return Err(Error::invalid(
+                "invalid raw block range, content or identity",
+            ));
+        }
+        end = b.source_range.end;
+    }
+    let mut unit_ids = HashSet::new();
+    let mut unit_end = 0;
+    for u in &raw.source_units {
+        u.range.slice(&text)?;
+        if !unit_ids.insert(u.source_id.as_str()) || u.range.start < unit_end {
+            return Err(Error::invalid(
+                "invalid source unit identity or overlapping range",
+            ));
+        }
+        unit_end = u.range.end;
+    }
+    for b in &raw.blocks {
+        if let Some(id) = &b.source_id {
+            let unit = raw
+                .source_units
+                .iter()
+                .find(|u| &u.source_id == id)
+                .ok_or_else(|| Error::invalid("raw block source unit missing"))?;
+            if b.source_range.start < unit.range.start || b.source_range.end > unit.range.end {
+                return Err(Error::invalid("raw block outside its source unit"));
+            }
+        }
+    }
+    if snapshot.media_type == "text/plain" && store.read(&snapshot.content)? != text.as_bytes() {
+        return Err(Error::invalid(
+            "plain source_text differs from exact snapshot",
+        ));
+    }
+    Ok(text)
+}
+pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<ArtifactRef> {
+    validate_language(language)?;
+    let raw: RawBook = store.json(raw_ref, "whisperbook.raw_book")?;
+    let source = validate_raw(store, &raw)?;
+    if language != raw.language {
+        return Err(Error::invalid("prepare language differs from raw language"));
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for b in &raw.blocks {
+        *counts.entry(b.text.trim()).or_default() += 1;
+    }
+    let mut blocks: Vec<ReadingBlock> = Vec::new();
+    let mut source_map = Vec::new();
+    for b in &raw.blocks {
+        let trimmed = b.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let leading = b.text.len() - b.text.trim_start().len();
+        let range = ByteRange {
+            start: b.source_range.start + leading,
+            end: b.source_range.start + leading + trimmed.len(),
+        };
+        let page_edge = source[..b.source_range.start]
+            .rsplit('\u{000c}')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+            || source[b.source_range.end..]
+                .split('\u{000c}')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .is_empty();
+        let furniture = (page_edge
+            && trimmed.chars().all(|c| c.is_ascii_digit())
+            && trimmed.len() < 8)
+            || (page_edge && trimmed.len() < 100 && counts.get(trimmed).copied().unwrap_or(0) > 1);
+        let mut role = if let Some(role) = b.role.as_deref() {
+            if !matches!(
+                role,
+                "narration" | "dialogue" | "heading" | "note" | "furniture" | "unknown"
+            ) {
+                return Err(Error::invalid("invalid raw role"));
+            }
+            role
+        } else if furniture {
+            "furniture"
+        } else if trimmed.starts_with(['—', '«', '“', '"']) {
+            "dialogue"
+        } else if trimmed.starts_with("# ")
+            || trimmed.starts_with("Chapter ")
+            || trimmed.starts_with("Chapitre ")
+        {
+            "heading"
+        } else {
+            "narration"
+        };
+        let previous_index = blocks.iter().rposition(|b| b.role != "furniture");
+        if role == "narration"
+            && let Some(index) = previous_index
+        {
+            let prev = &blocks[index];
+            let gap = clean_gap(
+                &source,
+                prev.source_ranges.last().unwrap().end,
+                range.start,
+                &blocks,
+            );
+            if prev.role == "dialogue"
+                && trimmed.chars().next().is_some_and(char::is_lowercase)
+                && gap.chars().all(char::is_whitespace)
+                && gap.matches('\n').count() <= 1
+            {
+                role = "dialogue";
+            }
+        }
+        // Explicit soft hyphens and a small lexicon permit deletion; lexical hyphens survive.
+        let join = previous_index
+            .and_then(|index| blocks.get(index))
+            .filter(|prev| prev.role == role && matches!(role, "narration" | "dialogue"))
+            .and_then(|prev| {
+                let gap = clean_gap(
+                    &source,
+                    prev.source_ranges.last().unwrap().end,
+                    range.start,
+                    &blocks,
+                );
+                let soft = prev.text.ends_with('\u{00ad}');
+                let last_word = prev.text.split_whitespace().last().unwrap_or("");
+                let next_word = trimmed.split_whitespace().next().unwrap_or("");
+                let lower = trimmed.chars().next().is_some_and(char::is_lowercase);
+                let lexical = matches!(
+                    next_word.trim_matches(|c: char| !c.is_alphabetic()),
+                    "il" | "elle"
+                        | "ils"
+                        | "elles"
+                        | "on"
+                        | "je"
+                        | "tu"
+                        | "nous"
+                        | "vous"
+                        | "ce"
+                        | "ci"
+                        | "là"
+                ) || last_word
+                    .strip_suffix('-')
+                    .unwrap_or(last_word)
+                    .contains('-');
+                let joined = format!(
+                    "{}{}",
+                    last_word.trim_end_matches('-'),
+                    next_word.trim_matches(|c: char| !c.is_alphabetic())
+                )
+                .to_lowercase();
+                let known = matches!(
+                    joined.as_str(),
+                    "transformation"
+                        | "international"
+                        | "internationalisation"
+                        | "internationalization"
+                        | "information"
+                        | "document"
+                        | "documentation"
+                        | "development"
+                        | "développement"
+                        | "environnement"
+                        | "environment"
+                        | "préparation"
+                        | "preparation"
+                        | "extraordinary"
+                );
+                let hard = known
+                    && prev.text.ends_with('-')
+                    && last_word.trim_end_matches('-').chars().count() >= 4
+                    && lower
+                    && !lexical;
+                let continuation =
+                    !prev.text.ends_with(['.', '!', '?', ':', ';', '»', '”']) && lower;
+                if gap.chars().all(char::is_whitespace)
+                    && (gap.matches('\n').count() <= 1 || gap.contains('\u{000c}'))
+                    && (soft || hard || continuation)
+                {
+                    Some(if soft || hard {
+                        1
+                    } else if prev.text.ends_with('-') {
+                        2
+                    } else {
+                        0
+                    })
+                } else {
+                    None
+                }
+            });
+        if let Some(join_kind) = join {
+            let prev = &mut blocks[previous_index.unwrap()];
+            if join_kind == 1 {
+                let removed = prev.text.pop().unwrap();
+                let n = removed.len_utf8();
+                let map: &mut MapSegment = source_map
+                    .iter_mut()
+                    .rev()
+                    .find(|m: &&mut MapSegment| m.block_id == prev.block_id)
+                    .unwrap();
+                map.reading_range.end -= n;
+                map.raw_range.end -= n;
+            } else if join_kind == 0 {
+                prev.text.push(' ');
+            }
+            let start = prev.text.len();
+            prev.text.push_str(trimmed);
+            prev.source_ranges.push(range.clone());
+            source_map.push(MapSegment {
+                block_id: prev.block_id.clone(),
+                reading_range: ByteRange {
+                    start,
+                    end: prev.text.len(),
+                },
+                raw_block_id: b.block_id.clone(),
+                raw_range: ByteRange {
+                    start: leading,
+                    end: leading + trimmed.len(),
+                },
+            });
+        } else {
+            let id = format!("reading-{}", b.block_id);
+            source_map.push(MapSegment {
+                block_id: id.clone(),
+                reading_range: ByteRange {
+                    start: 0,
+                    end: trimmed.len(),
+                },
+                raw_block_id: b.block_id.clone(),
+                raw_range: ByteRange {
+                    start: leading,
+                    end: leading + trimmed.len(),
+                },
+            });
+            blocks.push(ReadingBlock {
+                block_id: id,
+                text: trimmed.into(),
+                role: role.into(),
+                source_ranges: vec![range],
+            });
+        }
+    }
+    let chapters = chapter_structure(&blocks);
+    let book = ReadingBook {
+        schema_id: "whisperbook.reading_book".into(),
+        schema_version: 1,
+        raw_book: raw_ref.clone(),
+        language: language.into(),
+        chapters,
+        blocks,
+        source_map,
+        coverage: raw.coverage,
+    };
+    store.write_json("whisperbook.reading_book", &book)
+}
+/// Chapter membership follows the prepared reading order. Headings stay in the
+/// reading book and in their chapter so consumers can choose whether to narrate them.
+fn chapter_structure(blocks: &[ReadingBlock]) -> Vec<Chapter> {
+    let mut chapters: Vec<Chapter> = Vec::new();
+    for block in blocks.iter().filter(|b| b.role != "furniture") {
+        if chapters.is_empty() || block.role == "heading" {
+            chapters.push(Chapter {
+                chapter_id: format!("chapter-{}", chapters.len() + 1),
+                title: if block.role == "heading" {
+                    block
+                        .text
+                        .strip_prefix("# ")
+                        .unwrap_or(&block.text)
+                        .to_owned()
+                } else {
+                    "Document".into()
+                },
+                block_ids: Vec::new(),
+            });
+        }
+        chapters
+            .last_mut()
+            .unwrap()
+            .block_ids
+            .push(block.block_id.clone());
+    }
+    if chapters.is_empty() {
+        chapters.push(Chapter {
+            chapter_id: "chapter-1".into(),
+            title: "Document".into(),
+            block_ids: Vec::new(),
+        });
+    }
+    chapters
+}
+pub fn validate_language(language: &str) -> Result<()> {
+    if !matches!(language, "en" | "fr") {
+        return Err(Error::new(
+            "unsupported_language",
+            "supported languages are en and fr",
+        ));
+    }
+    Ok(())
+}
+
+fn clean_gap(source: &str, start: usize, end: usize, blocks: &[ReadingBlock]) -> String {
+    let mut cursor = start;
+    let mut gap = String::new();
+    for b in blocks.iter().filter(|b| b.role == "furniture") {
+        for r in &b.source_ranges {
+            if r.start >= cursor && r.end <= end {
+                gap.push_str(&source[cursor..r.start]);
+                cursor = r.end;
+            }
+        }
+    }
+    gap.push_str(&source[cursor..end]);
+    gap
+}

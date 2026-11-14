@@ -1,0 +1,90 @@
+# whisperbook-document
+
+Independent Rust document processor, version 0.1.0 (MIT). No sibling runtime,
+SDK, database or path dependency. This repository owns its DTOs and storage code.
+
+## Run
+
+```sh
+cargo build --locked --release
+cargo run -- describe
+cargo run -- execute --store /tmp/document-store < invocation.json
+```
+
+`execute` consumes one v1 Invocation and emits NDJSON artifact and terminal events.
+Diagnostics go to stderr. Store paths are host-local CLI arguments, never portable
+payload fields. `src/protocol.rs` contains the library DTOs. `execute`,
+`execute_json`, and `execute_with_context` provide the same processor behavior.
+`ExecutionContext` offers a host input limit and cooperative cancellation at
+operation boundaries; an in-progress third-party parser is not preempted.
+
+The library also builds `staticlib` and `cdylib`. The stable initial C surface is
+in `include/whisperbook_document.h`: `wb_document_call(store_path, invocation_json)`
+returns an allocated UTF-8 JSONL string, released by `wb_document_free`.
+
+## Implemented operations
+
+- `document.capture`: exact inline UTF-8 or explicitly granted `content_artifact`
+  bytes; payload also requires `media_type`, `source_name`, `language` (`en`/`fr`).
+  The host can import a local file as a `whisperbook.source_bytes` artifact, then
+  grant its full reference. No URL fetching or ambient file-path input exists.
+- `document.extract`: plain UTF-8, offline HTML/XHTML snapshots, EPUB ZIP container
+  and package spine in declared reading order, and real PDF text extraction via
+  `pdf-extract`. Exact original bytes remain in `source_snapshot`. A separately
+  hashed `source_text` stores normalized UTF-8 extraction coordinates. EPUB source
+  units retain archive member paths; PDF units retain page numbers. Non-plain
+  extraction reports partial coverage because images, visual layout and HTML
+  boilerplate are not represented in the text.
+- `document.prepare`: retains all raw data and furniture blocks, excludes furniture
+  from chapter flow, proposes dialogue/heading roles, splits chapters at retained headings, joins wrapped lines and
+  cross-page continuations, removes explicit soft hyphens, and removes hard line
+  hyphens only for a small conservative EN/FR lexicon. Lexical `dit-il`,
+  `bien-être`, `well-being` survive. Every copied span maps reading UTF-8 bytes to
+  exact raw block UTF-8 bytes; inserted spaces and removed hyphens are represented
+  by gaps in the map. Roles and excluded text remain reversible through `raw_book`.
+- `document.reconcile`: validates source anchors and context, maps stable source
+  ranges through split/merged reading blocks, and returns multiple placement
+  segments when needed. With explicitly granted `previous_reading_book`, changed
+  source exact quotes can reanchor; repeated matches remain ambiguous. Corrections
+  are placement proposals and are never applied to text or host logical IDs.
+
+## Integrity and bounds
+
+Artifacts live at `STORE/objects/SHA256`. JSON uses RFC 8785 JCS; bytes use SHA-256.
+Reads require complete explicit grants, recursively check JSON dependency grants,
+lengths, hashes and canonical envelopes; owning operations validate UTF-8 ranges
+and mapped content. Writes fsync a temporary file, atomically commit a complete
+object into place (Linux/Android renameat2 NOREPLACE; macOS hard link), and never replace an existing digest. Interrupted temporary
+files are ignored on restart. Symlink object files/directories are rejected.
+
+Limits: 32 MiB input/output artifacts, 128 MiB cumulative artifact-read budget,
+4096 artifact reads, 4096 ZIP entries, 8 MiB per ZIP member, 32 MiB total ZIP
+expanded size, compression-ratio checks, 2000 PDF pages, 100000 text blocks, and
+bounded JSON/XML traversal. ZIP members are read in memory; nothing is extracted
+onto the filesystem.
+
+PDF parsing uses a third-party in-process decoder: input, page count and resulting
+text are bounded, but decompression memory and CPU inside that decoder are not
+hard-isolated. Hosts processing hostile PDFs should run the CLI under OS resource
+limits. Scanned/image-only, encrypted and unsupported PDFs return typed errors;
+OCR and exact visual reading order are not implemented. EPUB path traversal,
+external resources, non-XHTML spine members and DTDs are rejected. HTML extraction
+prefers article/main content and drops navigation/script/style furniture; it is a
+heuristic snapshot extractor. Role and hard-hyphen heuristics are deliberately
+limited; they are not linguistic or layout proof.
+
+## Verification
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+```
+
+Tests cover authored EN/FR Unicode, exact source fidelity, map ranges, cross-page
+and lexical hyphens, reversible page furniture, EPUB spine ordering and malformed
+archives, actual PDF text, reanchoring uncertainty and split placement, explicit
+transitive access, tamper detection, restart behavior, protocol events and host
+cancellation/resource controls. No narration model, OCR or visual-layout quality
+claim is made.
