@@ -2,6 +2,7 @@ use crate::{
     Error, Result,
     control::Control,
     extract,
+    language::{Lang, tag_block},
     protocol::{ArtifactRef, ByteRange, Coverage},
     store::{Store, digest},
 };
@@ -58,6 +59,18 @@ pub struct ReadingBlock {
     pub text: String,
     pub role: String,
     pub source_ranges: Vec<ByteRange>,
+    /// Version 2 only: set when the block is not in the book language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Version 2 only: byte ranges of `text` whose language differs from the block's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub language_ranges: Vec<LanguageRange>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanguageRange {
+    pub range: ByteRange,
+    pub language: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -394,13 +407,26 @@ fn validate_raw_with_control(
     }
     Ok(text)
 }
+/// Version-1 preparation: one book language, byte-identical to releases before block language.
 pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<ArtifactRef> {
-    prepare_with_control(store, raw_ref, language, &Control::none())
+    prepare_with(store, raw_ref, language, false)
 }
+/// With `block_language` (feature `reading.block_language.v1`) the output is reading_book
+/// version 2 whose blocks may carry a language and quoted-passage language ranges.
+pub fn prepare_with(
+    store: &Store,
+    raw_ref: &ArtifactRef,
+    language: &str,
+    block_language: bool,
+) -> Result<ArtifactRef> {
+    prepare_with_control(store, raw_ref, language, block_language, &Control::none())
+}
+/// `prepare_with` under host-local cancellation.
 pub fn prepare_with_control(
     store: &Store,
     raw_ref: &ArtifactRef,
     language: &str,
+    block_language: bool,
     control: &Control<'_>,
 ) -> Result<ArtifactRef> {
     control.check()?;
@@ -613,15 +639,21 @@ pub fn prepare_with_control(
                 text: trimmed.into(),
                 role: role.into(),
                 source_ranges: vec![range],
+                language: None,
+                language_ranges: Vec::new(),
             });
         }
     }
     control.check()?;
     remove_soft_hyphens(&mut blocks, &mut source_map);
+    if block_language {
+        tag_languages(&mut blocks, language);
+    }
     let chapters = chapter_structure(&blocks);
+    let version = if block_language { 2 } else { 1 };
     let book = ReadingBook {
         schema_id: "whisperbook.reading_book".into(),
-        schema_version: 1,
+        schema_version: version,
         raw_book: raw_ref.clone(),
         language: language.into(),
         chapters,
@@ -630,7 +662,27 @@ pub fn prepare_with_control(
         coverage: raw.coverage,
     };
     control.check()?;
-    store.write_json("whisperbook.reading_book", &book)
+    store.write_json_versioned("whisperbook.reading_book", version, &book)
+}
+/// Apply the language discriminator to final block text. Furniture is never read aloud,
+/// so it is left untagged.
+fn tag_languages(blocks: &mut [ReadingBlock], book_language: &str) {
+    let book = Lang::parse(book_language).expect("book language was validated");
+    for block in blocks.iter_mut().filter(|b| b.role != "furniture") {
+        let tagging = tag_block(&block.text, book);
+        block.language = tagging.block.map(|l| l.code().into());
+        block.language_ranges = tagging
+            .ranges
+            .into_iter()
+            .map(|(r, l)| LanguageRange {
+                range: ByteRange {
+                    start: r.start,
+                    end: r.end,
+                },
+                language: l.code().into(),
+            })
+            .collect();
+    }
 }
 /// Remove invisible discretionary hyphens while retaining exact copied-span maps.
 fn remove_soft_hyphens(blocks: &mut [ReadingBlock], maps: &mut Vec<MapSegment>) {
