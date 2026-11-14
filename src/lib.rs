@@ -86,37 +86,59 @@ const BASE_FEATURES: &[&str] = &[
     "document.html.snapshot",
     "document.source_map",
 ];
-fn feature_supported(operation_id: &str, feature: &str) -> bool {
-    BASE_FEATURES.contains(&feature)
-        || (feature == BLOCK_LANGUAGE_FEATURE && operation_id == "document.prepare")
-}
+/// Languages every operation and every profile entry handles.
+const LANGUAGES: &[&str] = &["en", "fr"];
 /// Adapter version before block language existed. Its version-1 output is byte-identical to
 /// the current one, so requests pinned to it keep working; it never had the detector, so
 /// it cannot carry the block-language feature.
 pub const PRIOR_ADAPTER_VERSION: &str = "1.0.0";
-fn profile_for(adapter_version: &str) -> Value {
-    json!({"profile_id":"default","adapter_id":"whisperbook-document","adapter_version":adapter_version,"model_assets":[],"settings":{}})
+const CURRENT_ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Profile entries, current first, prior second.
+const ENTRY_VERSIONS: [&str; 2] = [CURRENT_ADAPTER_VERSION, PRIOR_ADAPTER_VERSION];
+/// The one source of truth for features: what a profile entry honours. `describe` advertises
+/// it and `run` enforces it. The operation-level list is the current entry's list.
+fn entry_features(operation_id: &str, adapter_version: &str) -> Vec<&'static str> {
+    let mut features = BASE_FEATURES.to_vec();
+    if operation_id == "document.prepare" && adapter_version != PRIOR_ADAPTER_VERSION {
+        features.push(BLOCK_LANGUAGE_FEATURE);
+    }
+    features
+}
+/// Payload reference fields each operation dereferences, with their artifact schema.
+fn input_fields(operation_id: &str) -> &'static [(&'static str, &'static str)] {
+    match operation_id {
+        "document.extract" => &[("source_snapshot", "source_snapshot")],
+        "document.prepare" => &[("raw_book", "raw_book")],
+        "document.reconcile" => &[
+            ("reading_book", "reading_book"),
+            ("corrections", "corrections"),
+            ("previous_reading_book", "reading_book"),
+        ],
+        _ => &[],
+    }
+}
+/// Artifact versions an operation reads for an input schema. Reconcile reads block text
+/// only, so it reads either reading_book version.
+fn input_versions(operation_id: &str, schema: &str) -> &'static [u32] {
+    if operation_id == "document.reconcile" && schema == "reading_book" {
+        &[1, 2]
+    } else {
+        &[1]
+    }
+}
+fn profile_for(operation_id: &str, adapter_version: &str) -> Value {
+    json!({"profile_id":"default","adapter_id":"whisperbook-document","adapter_version":adapter_version,"model_assets":[],"settings":{},"languages":LANGUAGES,"features":entry_features(operation_id, adapter_version)})
 }
 pub fn describe() -> Value {
-    // Current profile first, prior second. The capability schema has no way to say that a
-    // feature is only available under one profile; `run` enforces it.
-    let profiles = [
-        profile_for(env!("CARGO_PKG_VERSION")),
-        profile_for(PRIOR_ADAPTER_VERSION),
-    ];
     let schema = |name: &str, versions: &[u32]| json!({"schema_id":format!("whisperbook.{name}"),"versions":versions});
     let operations = [
-        ("document.capture", vec![], "source_snapshot"),
-        ("document.extract", vec!["source_snapshot"], "raw_book"),
-        ("document.prepare", vec!["raw_book"], "reading_book"),
-        (
-            "document.reconcile",
-            vec!["reading_book", "corrections"],
-            "reconciliation",
-        ),
+        ("document.capture", "source_snapshot"),
+        ("document.extract", "raw_book"),
+        ("document.prepare", "reading_book"),
+        ("document.reconcile", "reconciliation"),
     ]
     .into_iter()
-    .map(|(id, inputs, output)| {
+    .map(|(id, output)| {
         let mut outputs = Vec::new();
         if matches!(id, "document.capture" | "document.extract") {
             outputs.push(schema("source_bytes", &[1]));
@@ -126,36 +148,29 @@ pub fn describe() -> Value {
             output,
             if id == "document.prepare" { &[1, 2] } else { &[1] },
         ));
-        let mut features = BASE_FEATURES.to_vec();
-        if id == "document.prepare" {
-            features.push(BLOCK_LANGUAGE_FEATURE);
+        let mut inputs: Vec<&str> = Vec::new();
+        for (_, name) in input_fields(id) {
+            if !inputs.contains(name) {
+                inputs.push(name);
+            }
         }
         json!({
             "operation_id": id,
             "operation_versions": [1],
             "input_schema_versions": inputs
                 .into_iter()
-                // Reconcile reads block text only, so it reads either reading_book version.
-                .map(|name| {
-                    schema(
-                        name,
-                        if id == "document.reconcile" && name == "reading_book" {
-                            &[1, 2]
-                        } else {
-                            &[1]
-                        },
-                    )
-                })
+                .map(|name| schema(name, input_versions(id, name)))
                 .collect::<Vec<_>>(),
             "output_schema_versions": outputs,
-            "features": features,
-            "languages": ["en", "fr"],
+            "features": entry_features(id, CURRENT_ADAPTER_VERSION),
+            "languages": LANGUAGES,
             "media_types": ["text/plain", "text/html", "application/xhtml+xml", "application/epub+zip", "application/pdf"],
-            "profiles": profiles,
+            // Current profile first, prior second; each lists only what it honours.
+            "profiles": ENTRY_VERSIONS.map(|v| profile_for(id, v)),
         })
     })
     .collect::<Vec<_>>();
-    json!({"wire_version":"1.2.0","adapter_id":"whisperbook-document","adapter_version":env!("CARGO_PKG_VERSION"),"operations":operations,"diagnostic":false})
+    json!({"wire_version":"1.2.0","adapter_id":"whisperbook-document","adapter_version":CURRENT_ADAPTER_VERSION,"operations":operations,"diagnostic":false})
 }
 /// Host-local execution controls. Cancellation is checked at operation boundaries.
 pub struct ExecutionContext {
@@ -261,7 +276,7 @@ fn run(i: &Invocation, path: &Path) -> Result<(Vec<ArtifactRef>, String)> {
     }
     let p = &r.execution_profile;
     if p.adapter_id != "whisperbook-document"
-        || ![env!("CARGO_PKG_VERSION"), PRIOR_ADAPTER_VERSION].contains(&p.adapter_version.as_str())
+        || !ENTRY_VERSIONS.contains(&p.adapter_version.as_str())
         || !p.settings.is_empty()
         || !p.model_assets.is_empty()
     {
@@ -270,14 +285,30 @@ fn run(i: &Invocation, path: &Path) -> Result<(Vec<ArtifactRef>, String)> {
             "profile adapter/version/settings/model assets unsupported",
         ));
     }
-    if r.required_features.iter().any(|f| {
-        !feature_supported(&r.operation_id, f)
-            || (f == BLOCK_LANGUAGE_FEATURE && p.adapter_version == PRIOR_ADAPTER_VERSION)
-    }) {
+    let honoured = entry_features(&r.operation_id, &p.adapter_version);
+    if r.required_features
+        .iter()
+        .any(|f| !honoured.contains(&f.as_str()))
+    {
         return Err(Error::new(
             "unsupported_feature",
-            "required feature unsupported",
+            "required feature unsupported by the pinned profile entry",
         ));
+    }
+    // An artifact version the reader does not advertise is unsupported, decided from the
+    // reference alone before any bytes are read.
+    for (field, schema) in input_fields(&r.operation_id) {
+        if let Some(reference) = r
+            .payload
+            .get(field)
+            .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
+            && !input_versions(&r.operation_id, schema).contains(&reference.schema_version)
+        {
+            return Err(Error::new(
+                "unsupported_version",
+                "artifact schema version is not advertised for this input",
+            ));
+        }
     }
     let store = store::Store::new(path, &r.input_artifacts);
     // Validate every grant, including unused and transitive declared bytes, before execution.
