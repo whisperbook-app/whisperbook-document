@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as store:
         invocation = {"execution_id": "schema-test", "attempt_id": "1", "request": {
             "operation_id": operation, "operation_version": 1, "payload": payload,
             "input_artifacts": refs.copy(), "required_features": [], "execution_profile": {
-                "profile_id": "default", "adapter_id": "whisperbook-document", "adapter_version": "0.1.0",
+                "profile_id": "default", "adapter_id": "whisperbook-document", "adapter_version": "1.0.0",
                 "model_assets": [], "settings": {}}}}
         check("invocation.schema.json", invocation)
         output = subprocess.check_output([binary, "execute", "--store", store], input=json.dumps(invocation).encode())
@@ -61,4 +61,19 @@ with tempfile.TemporaryDirectory() as store:
                       "media_type": "application/json", "byte_length": len(data)}
     refs.append(correction_ref)
     run("document.reconcile", {"reading_book": reading, "corrections": correction_ref})
-print("Capabilities, invocation, all events and capture/extract/prepare/reconcile artifacts match normative schemas.")
+    # Validate the same public protocol and released artifact schemas with real
+    # authored binary sources, including semantic role spans from EPUB XHTML.
+    fixture_dir = Path(__file__).parent / "fixtures"
+    for language in ("en", "fr"):
+        for suffix, media in (("pdf", "application/pdf"), ("epub", "application/epub+zip")):
+            data = (fixture_dir / f"authored-{language}.{suffix}").read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            (Path(store) / "objects" / digest).write_bytes(data)
+            content = {"schema_id": "whisperbook.source_bytes", "schema_version": 1,
+                       "sha256": digest, "media_type": media, "byte_length": len(data)}
+            refs.append(content)
+            source = run("document.capture", {"content_artifact": content, "media_type": media,
+                                             "source_name": f"authored-{language}.{suffix}", "language": language})
+            raw = run("document.extract", {"source_snapshot": source})
+            run("document.prepare", {"raw_book": raw, "language": language})
+print("Capabilities, invocation, events and text/ENFR binary PDF/EPUB artifacts match normative schemas.")

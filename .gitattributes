@@ -1,0 +1,3 @@
+# Authored binary fixtures preserve their exact bytes (including PDF xref records).
+*.pdf binary
+*.epub binary

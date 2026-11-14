@@ -70,7 +70,7 @@ fn profile() -> Profile {
     Profile {
         profile_id: "default".into(),
         adapter_id: "whisperbook-document".into(),
-        adapter_version: "0.1.0".into(),
+        adapter_version: env!("CARGO_PKG_VERSION").into(),
         model_assets: vec![],
         settings: Default::default(),
     }
@@ -510,4 +510,326 @@ fn pdf_chapter_headings_split_english_and_french() {
         assert_eq!(book.chapters[1].block_ids.len(), 2);
         assert_eq!(book.coverage.status, "partial");
     }
+}
+
+impl Fixture {
+    fn invoke(&mut self, operation: &str, payload: serde_json::Value) -> ArtifactRef {
+        let i = Invocation {
+            execution_id: "document-fixture".into(),
+            attempt_id: "1".into(),
+            request: Request {
+                operation_id: operation.into(),
+                operation_version: 1,
+                payload,
+                input_artifacts: self.refs.clone(),
+                required_features: vec![],
+                execution_profile: profile(),
+            },
+        };
+        let events = whisperbook_document::execute(&i, self.dir.path());
+        assert_eq!(events.last().unwrap().event_type, "completed", "{events:?}");
+        let outputs = events
+            .into_iter()
+            .filter_map(|e| e.artifact)
+            .collect::<Vec<_>>();
+        let output = outputs.last().unwrap().clone();
+        self.refs.extend(outputs);
+        output
+    }
+    fn binary_pipeline(
+        &mut self,
+        bytes: &[u8],
+        media: &str,
+        lang: &str,
+    ) -> (ArtifactRef, ArtifactRef, ArtifactRef) {
+        let content = self
+            .store()
+            .write("whisperbook.source_bytes", media, bytes)
+            .unwrap();
+        self.refs.push(content.clone());
+        let snapshot = self.invoke("document.capture", json!({"content_artifact": content, "media_type": media, "source_name": "authored ENFR fixture", "language": lang}));
+        let raw = self.invoke("document.extract", json!({"source_snapshot": snapshot}));
+        let reading = self.invoke(
+            "document.prepare",
+            json!({"raw_book": raw, "language": lang}),
+        );
+        (snapshot, raw, reading)
+    }
+}
+
+#[test]
+fn authored_binary_epubs_keep_semantic_chapters_notes_tables_and_exact_source() {
+    for (lang, bytes, first, second) in [
+        (
+            "en",
+            include_bytes!("fixtures/authored-en.epub").as_slice(),
+            "The garden",
+            "The return",
+        ),
+        (
+            "fr",
+            include_bytes!("fixtures/authored-fr.epub").as_slice(),
+            "Le jardin",
+            "Le retour",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        let (source_ref, raw_ref, reading_ref) =
+            f.binary_pipeline(bytes, "application/epub+zip", lang);
+        let snapshot: SourceSnapshot = f.value(&source_ref);
+        assert_eq!(f.store().read(&snapshot.content).unwrap(), bytes);
+        let raw: RawBook = f.value(&raw_ref);
+        let reading: ReadingBook = f.value(&reading_ref);
+        assert_eq!(
+            reading
+                .chapters
+                .iter()
+                .map(|c| c.title.as_str())
+                .collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert!(reading.blocks.iter().any(|b| b.text == "Élodie said: Oui!"));
+        assert!(
+            reading
+                .blocks
+                .iter()
+                .any(|b| b.role == "note" && b.text == "Une note française.")
+        );
+        assert!(
+            reading
+                .blocks
+                .iter()
+                .any(|b| b.role == "furniture" && b.text == "Year Total")
+        );
+        assert!(
+            raw.blocks
+                .iter()
+                .any(|b| b.role.as_deref() == Some("furniture") && b.text == "2026 2")
+        );
+        assert!(
+            reading
+                .chapters
+                .iter()
+                .flat_map(|c| &c.block_ids)
+                .all(|id| reading
+                    .blocks
+                    .iter()
+                    .any(|b| &b.block_id == id && b.role != "furniture"))
+        );
+        assert_eq!(
+            raw.source_units[1].path.as_deref(),
+            Some("OPS/text/chapter one.xhtml")
+        );
+        for m in &reading.source_map {
+            let b = reading
+                .blocks
+                .iter()
+                .find(|b| b.block_id == m.block_id)
+                .unwrap();
+            let r = raw
+                .blocks
+                .iter()
+                .find(|b| b.block_id == m.raw_block_id)
+                .unwrap();
+            assert_eq!(
+                m.reading_range.slice(&b.text).unwrap(),
+                m.raw_range.slice(&r.text).unwrap()
+            );
+        }
+        assert_eq!(reading.coverage.status, "partial");
+    }
+}
+
+#[test]
+fn authored_binary_pdfs_join_across_furniture_with_reversible_utf8_maps() {
+    for (lang, bytes, expected) in [
+        (
+            "en",
+            include_bytes!("fixtures/authored-en.pdf").as_slice(),
+            "An information source.",
+        ),
+        (
+            "fr",
+            include_bytes!("fixtures/authored-fr.pdf").as_slice(),
+            "Une transformation étonnante.",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        let (_, raw_ref, reading_ref) = f.binary_pipeline(bytes, "application/pdf", lang);
+        let raw: RawBook = f.value(&raw_ref);
+        let reading: ReadingBook = f.value(&reading_ref);
+        assert_eq!(raw.source_units.len(), 2);
+        assert_eq!(reading.chapters.len(), 2, "{:?}", reading.blocks);
+        let b = reading.blocks.iter().find(|b| b.text == expected).unwrap();
+        assert_eq!(b.source_ranges.len(), 2);
+        assert_eq!(
+            reading
+                .blocks
+                .iter()
+                .filter(|b| b.role == "furniture")
+                .count(),
+            4
+        );
+        for m in reading
+            .source_map
+            .iter()
+            .filter(|m| m.block_id == b.block_id)
+        {
+            let r = raw
+                .blocks
+                .iter()
+                .find(|r| r.block_id == m.raw_block_id)
+                .unwrap();
+            assert_eq!(
+                m.reading_range.slice(&b.text).unwrap(),
+                m.raw_range.slice(&r.text).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn whole_page_repetition_and_plain_numeric_titles_are_retained() {
+    let mut f = Fixture::new();
+    let (_, _, r) = f.pipeline("Repeated prose.\u{000c}Repeated prose.", "en");
+    let b: ReadingBook = f.value(&r);
+    assert!(b.blocks.iter().all(|b| b.role != "furniture"));
+    let (_, _, r) = f.pipeline("1984", "en");
+    let b: ReadingBook = f.value(&r);
+    assert_ne!(b.blocks[0].role, "furniture");
+}
+
+#[test]
+fn html_keeps_inline_spelling_punctuation_mixed_content_and_rejects_empty() {
+    assert_eq!(
+        extract::html_text("<p>Élo<em>die</em>, a <b>friend</b>.</p>").unwrap(),
+        "Élodie, a friend."
+    );
+    assert_eq!(
+        extract::html_text("<ul><li>Before<p>Inside.</p>After</li></ul>").unwrap(),
+        "Before\n\nInside.\n\nAfter"
+    );
+    assert_eq!(
+        extract::html_text(
+            "<p>Readable<script>bad()</script> prose<span hidden>secret</span>.</p>"
+        )
+        .unwrap(),
+        "Readable prose."
+    );
+    assert_eq!(
+        extract::html_text("<script>only script()</script>")
+            .unwrap_err()
+            .code,
+        "unsupported"
+    );
+}
+
+#[test]
+fn inline_soft_hyphens_are_removed_with_exact_copy_spans() {
+    let mut f = Fixture::new();
+    let (_, raw_ref, reading_ref) = f.pipeline("Un déve\u{00ad}loppe\u{00ad}ment étonnant.", "fr");
+    let raw: RawBook = f.value(&raw_ref);
+    let b: ReadingBook = f.value(&reading_ref);
+    assert_eq!(b.blocks[0].text, "Un développement étonnant.");
+    assert_eq!(b.source_map.len(), 3);
+    for m in &b.source_map {
+        let r = raw
+            .blocks
+            .iter()
+            .find(|r| r.block_id == m.raw_block_id)
+            .unwrap();
+        assert_eq!(
+            m.reading_range.slice(&b.blocks[0].text).unwrap(),
+            m.raw_range.slice(&r.text).unwrap()
+        );
+    }
+}
+
+#[test]
+fn epub_rejects_unsafe_uris_duplicate_ids_and_incomplete_xml() {
+    let container = "<container><rootfile full-path=\"OPS/book.opf\"/></container>";
+    for href in [
+        "../../escape.xhtml",
+        "https://example.org/book.xhtml",
+        "%2e%2e/%2e%2e/out.xhtml",
+        "bad%xx.xhtml",
+    ] {
+        let package = format!(
+            "<package><manifest><item id=\"a\" href=\"{href}\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"a\"/></spine></package>"
+        );
+        assert_eq!(
+            extract::extract(
+                &epub(&[
+                    ("META-INF/container.xml", container),
+                    ("OPS/book.opf", &package)
+                ]),
+                "application/epub+zip"
+            )
+            .unwrap_err()
+            .code,
+            "invalid_input"
+        );
+    }
+    for package in [
+        "<package><manifest><item id=\"a\" href=\"a.xhtml\" media-type=\"text/html\"/><item id=\"a\" href=\"a.xhtml\" media-type=\"text/html\"/></manifest><spine><itemref idref=\"a\"/></spine></package>",
+        "<package><manifest><item id=\"a\" href=\"a.xhtml\" media-type=\"text/html\"/></manifest><spine><itemref idref=\"a\"/><itemref idref=\"a\"/></spine></package>",
+        "<package><spine><itemref idref=\"a\"/>",
+    ] {
+        assert_eq!(
+            extract::extract(
+                &epub(&[
+                    ("META-INF/container.xml", container),
+                    ("OPS/book.opf", package),
+                    ("OPS/a.xhtml", "<p>Text.</p>")
+                ]),
+                "application/epub+zip"
+            )
+            .unwrap_err()
+            .code,
+            "invalid_input"
+        );
+    }
+    let empty = pdf_fixture(&[]);
+    let error = extract::extract(empty.as_bytes(), "application/pdf").unwrap_err();
+    assert_eq!(error.code, "unsupported");
+    assert!(error.message.contains("OCR"));
+}
+
+#[test]
+fn html_snapshot_links_and_image_only_pdf_have_explicit_interface_results() {
+    let mut f = Fixture::new();
+    let html = b"<main><h1>A linked story</h1><p>An <a href=\"https://example.invalid/story\">offline link</a>.</p><p>Read locally.</p></main>";
+    let (_, _, reading) = f.binary_pipeline(html, "text/html", "en");
+    let book: ReadingBook = f.value(&reading);
+    assert_eq!(book.chapters[0].title, "A linked story");
+    assert!(book.blocks.iter().any(|b| b.text == "An offline link."));
+    let bytes = include_bytes!("fixtures/authored-image-only.pdf");
+    let error = extract::extract(bytes, "application/pdf").unwrap_err();
+    assert_eq!(error.code, "unsupported");
+    assert!(error.message.contains("OCR"));
+    let content = f
+        .store()
+        .write("whisperbook.source_bytes", "application/pdf", bytes)
+        .unwrap();
+    f.refs.push(content.clone());
+    let source = f.invoke("document.capture", json!({"content_artifact":content,"media_type":"application/pdf","source_name":"image-only authored fixture","language":"en"}));
+    let i = Invocation {
+        execution_id: "scan".into(),
+        attempt_id: "1".into(),
+        request: Request {
+            operation_id: "document.extract".into(),
+            operation_version: 1,
+            payload: json!({"source_snapshot": source}),
+            input_artifacts: f.refs.clone(),
+            required_features: vec![],
+            execution_profile: profile(),
+        },
+    };
+    let events = whisperbook_document::execute(&i, f.dir.path());
+    let failed = events.last().unwrap();
+    assert_eq!(failed.event_type, "failed");
+    assert_eq!(failed.error.as_ref().unwrap().code, "unsupported");
+    assert!(failed.error.as_ref().unwrap().message.contains("OCR"));
+    let snapshot: SourceSnapshot = f.value(&source);
+    assert_eq!(f.store().read(&snapshot.content).unwrap(), bytes);
 }

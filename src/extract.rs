@@ -13,6 +13,8 @@ pub struct Unit {
     pub text: String,
     pub page: Option<u32>,
     pub path: Option<String>,
+    /// Roles reference exact UTF-8 byte ranges in this unit’s extracted text.
+    pub roles: Vec<(std::ops::Range<usize>, String)>,
 }
 pub fn extract(bytes: &[u8], media: &str) -> Result<Vec<Unit>> {
     if bytes.len() > MAX_BYTES {
@@ -26,15 +28,20 @@ pub fn extract(bytes: &[u8], media: &str) -> Result<Vec<Unit>> {
                 .into(),
             page: None,
             path: None,
+            roles: Vec::new(),
         }]),
-        "text/html" | "application/xhtml+xml" => Ok(vec![Unit {
-            source_id: "content".into(),
-            text: html_text(
+        "text/html" | "application/xhtml+xml" => {
+            let (text, roles) = html_blocks(
                 std::str::from_utf8(bytes).map_err(|_| Error::invalid("HTML is not UTF-8"))?,
-            )?,
-            page: None,
-            path: None,
-        }]),
+            )?;
+            Ok(vec![Unit {
+                source_id: "content".into(),
+                text,
+                page: None,
+                path: None,
+                roles,
+            }])
+        }
         "application/epub+zip" => epub(bytes),
         "application/pdf" => {
             let pages = pdf_extract::extract_text_from_mem_by_pages(bytes).map_err(|_| {
@@ -60,6 +67,7 @@ pub fn extract(bytes: &[u8], media: &str) -> Result<Vec<Unit>> {
                     text,
                     page: Some((i + 1) as u32),
                     path: None,
+                    roles: Vec::new(),
                 })
                 .collect())
         }
@@ -70,6 +78,10 @@ pub fn extract(bytes: &[u8], media: &str) -> Result<Vec<Unit>> {
     }
 }
 pub fn html_text(input: &str) -> Result<String> {
+    html_blocks(input).map(|(text, _)| text)
+}
+type RoleSpans = Vec<(std::ops::Range<usize>, String)>;
+fn html_blocks(input: &str) -> Result<(String, RoleSpans)> {
     let doc = Html::parse_document(input);
     let content = Selector::parse("article, main, [role=main]").unwrap();
     let fallback = Selector::parse("body").unwrap();
@@ -78,67 +90,138 @@ pub fn html_text(input: &str) -> Result<String> {
         .max_by_key(|e| e.text().map(str::len).sum::<usize>())
         .or_else(|| doc.select(&fallback).next())
         .unwrap_or_else(|| doc.root_element());
-    let blocks = Selector::parse("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre").unwrap();
-    let mut out = Vec::new();
-    for el in root.select(&blocks) {
-        if el
-            .ancestors()
-            .filter_map(scraper::ElementRef::wrap)
-            .any(|a| {
-                matches!(
-                    a.value().name(),
-                    "script" | "style" | "nav" | "header" | "footer" | "aside"
-                )
-            })
-        {
-            continue;
-        }
-        if el
-            .descendants()
-            .filter_map(scraper::ElementRef::wrap)
-            .skip(1)
-            .any(|d| matches!(d.value().name(), "p" | "li" | "blockquote" | "pre"))
-        {
-            continue;
-        }
-        let text = el
-            .text()
-            .collect::<Vec<_>>()
-            .join(" ")
+    let mut output = HtmlOutput::default();
+    walk_html(root, None, 0, &mut output)?;
+    output.flush();
+    if output.text.trim().is_empty() {
+        return Err(Error::new(
+            "unsupported_document",
+            "HTML has no readable text; scripts and images are not extracted",
+        ));
+    }
+    Ok((output.text, output.roles))
+}
+#[derive(Default)]
+struct HtmlOutput {
+    text: String,
+    pending: String,
+    role: Option<String>,
+    roles: RoleSpans,
+}
+impl HtmlOutput {
+    fn flush(&mut self) {
+        let text = self
+            .pending
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if !text.is_empty() {
-            out.push(text);
+        self.pending.clear();
+        if text.is_empty() {
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push_str("\n\n");
+        }
+        let start = self.text.len();
+        self.text.push_str(&text);
+        if let Some(role) = &self.role {
+            self.roles.push((start..self.text.len(), role.clone()));
         }
     }
-    if out.is_empty() {
-        let mut text = String::new();
-        for node in root.descendants() {
-            if let Some(t) = node.value().as_text() {
-                if node
-                    .ancestors()
-                    .filter_map(scraper::ElementRef::wrap)
-                    .any(|a| {
-                        matches!(
-                            a.value().name(),
-                            "script" | "style" | "nav" | "header" | "footer" | "aside"
-                        )
-                    })
-                {
-                    continue;
-                }
-                text.push_str(t);
-                text.push(' ');
-            }
+}
+fn walk_html(
+    el: scraper::ElementRef<'_>,
+    inherited: Option<&str>,
+    depth: usize,
+    out: &mut HtmlOutput,
+) -> Result<()> {
+    if depth > 256 {
+        return Err(Error::limit("HTML nesting exceeds 256"));
+    }
+    let name = el.value().name();
+    if matches!(name, "script" | "style" | "template" | "noscript")
+        || el.value().attr("hidden").is_some()
+        || el.value().attr("aria-hidden") == Some("true")
+    {
+        return Ok(());
+    }
+    let kinds = el
+        .value()
+        .attr("epub:type")
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let aria = el.value().attr("role").unwrap_or("");
+    let role = if inherited == Some("furniture") {
+        inherited
+    } else if kinds
+        .iter()
+        .any(|k| matches!(*k, "footnote" | "endnote" | "rearnote"))
+        || matches!(aria, "doc-footnote" | "doc-endnote")
+    {
+        Some("note")
+    } else if kinds.iter().any(|k| {
+        matches!(
+            *k,
+            "frontmatter" | "toc" | "titlepage" | "copyright-page" | "pagebreak"
+        )
+    }) || matches!(aria, "doc-toc" | "doc-pagebreak")
+        || matches!(name, "nav" | "header" | "footer" | "table" | "aside")
+    {
+        Some("furniture")
+    } else if matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+        Some("heading")
+    } else {
+        inherited
+    };
+    let block = matches!(
+        name,
+        "p" | "div"
+            | "section"
+            | "article"
+            | "main"
+            | "nav"
+            | "header"
+            | "footer"
+            | "aside"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "li"
+            | "blockquote"
+            | "pre"
+            | "table"
+            | "tr"
+    );
+    let changed = out.role.as_deref() != role;
+    if block || changed {
+        out.flush();
+    }
+    out.role = role.map(str::to_owned);
+    if name == "br" {
+        out.pending.push(' ');
+    }
+    if matches!(name, "td" | "th") && !out.pending.is_empty() {
+        out.pending.push(' ');
+    }
+    for child in el.children() {
+        if let Some(text) = child.value().as_text() {
+            out.pending.push_str(text);
+        } else if let Some(child) = scraper::ElementRef::wrap(child) {
+            walk_html(child, role, depth + 1, out)?;
         }
-        out.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        if out.text.len() + out.pending.len() > MAX_BYTES {
+            return Err(Error::limit("HTML output exceeds limit"));
+        }
     }
-    let out = out.join("\n\n");
-    if out.len() > MAX_BYTES {
-        return Err(Error::limit("HTML output exceeds limit"));
+    if block || changed {
+        out.flush();
     }
-    Ok(out)
+    out.role = inherited.map(str::to_owned);
+    Ok(())
 }
 fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
@@ -183,8 +266,11 @@ fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
         if name == "item" {
             if let (Some(id), Some(href), Some(media)) =
                 (attrs.get("id"), attrs.get("href"), attrs.get("media-type"))
+                && manifest
+                    .insert(id.clone(), (href.clone(), media.clone()))
+                    .is_some()
             {
-                manifest.insert(id.clone(), (href.clone(), media.clone()));
+                return Err(Error::invalid("duplicate EPUB manifest id"));
             }
         } else if name == "itemref"
             && attrs.get("linear").map(String::as_str) != Some("no")
@@ -198,7 +284,11 @@ fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
     }
     let base = Path::new(&package).parent().unwrap_or(Path::new(""));
     let mut units = Vec::new();
+    let mut seen_spine = HashSet::new();
     for id in spine {
+        if !seen_spine.insert(id.clone()) {
+            return Err(Error::invalid("duplicate EPUB spine id"));
+        }
         let (href, media) = manifest
             .get(&id)
             .ok_or_else(|| Error::invalid("EPUB spine references missing manifest item"))?;
@@ -208,25 +298,70 @@ fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
                 "EPUB spine contains non-XHTML item",
             ));
         }
-        let href = href.split('#').next().unwrap_or(href);
-        safe_path(href)?;
-        let path = base.join(href).to_string_lossy().replace('\\', "/");
-        safe_path(&path)?;
+        let path = archive_href(base, href)?;
         let source = zip_text(&mut zip, &path)?;
-        let text = html_text(&source)?;
+        let (text, roles) = html_blocks(&source)?;
         units.push(Unit {
             source_id: format!("spine:{}", id),
             text,
             page: None,
             path: Some(path),
+            roles,
         });
     }
     Ok(units)
 }
+/// Resolve an EPUB URI against its package directory, never the host filesystem.
+fn archive_href(base: &Path, href: &str) -> Result<String> {
+    let href = href.split('#').next().unwrap_or(href);
+    let mut decoded = Vec::new();
+    let bytes = href.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let pair = bytes
+                .get(i + 1..i + 3)
+                .ok_or_else(|| Error::invalid("invalid EPUB URI escape"))?;
+            let hex =
+                std::str::from_utf8(pair).map_err(|_| Error::invalid("invalid EPUB URI escape"))?;
+            decoded.push(
+                u8::from_str_radix(hex, 16)
+                    .map_err(|_| Error::invalid("invalid EPUB URI escape"))?,
+            );
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded =
+        String::from_utf8(decoded).map_err(|_| Error::invalid("EPUB URI is not UTF-8"))?;
+    if decoded.starts_with('/') || decoded.contains([':', '\\', '\0', '?']) {
+        return Err(Error::invalid("external or unsafe EPUB URI"));
+    }
+    let mut parts = base
+        .components()
+        .map(|p| p.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    for part in decoded.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(Error::invalid("EPUB URI escapes archive root"));
+                }
+            }
+            part => parts.push(part.to_owned()),
+        }
+    }
+    let path = parts.join("/");
+    safe_path(&path)?;
+    Ok(path)
+}
 fn safe_path(path: &str) -> Result<()> {
     if path.is_empty()
         || path.contains('\\')
-        || path.contains(':')
+        || path.contains([':', '\0'])
         || Path::new(path)
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
@@ -250,10 +385,29 @@ type Tag = (String, HashMap<String, String>);
 fn xml_tags(text: &str) -> Result<Vec<Tag>> {
     let mut reader = Reader::from_str(text);
     let mut tags = Vec::new();
+    let mut tag_count = 0usize;
     let mut depth = 0usize;
+    let mut roots = 0usize;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+            Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
+                let (e, opens) = match &event {
+                    Event::Start(e) => (e, true),
+                    Event::Empty(e) => (e, false),
+                    _ => unreachable!(),
+                };
+                if depth == 0 {
+                    roots += 1;
+                    if roots > 1 {
+                        return Err(Error::invalid("EPUB XML has multiple roots"));
+                    }
+                }
+                if opens {
+                    depth += 1;
+                    if depth > 256 {
+                        return Err(Error::limit("EPUB XML nesting exceeds 256"));
+                    }
+                }
                 if matches!(e.name().as_ref(), b"!DOCTYPE") {
                     return Err(Error::invalid("DTD is unsupported"));
                 }
@@ -269,13 +423,26 @@ fn xml_tags(text: &str) -> Result<Vec<Tag>> {
                     );
                 }
                 tags.push((name, attrs));
-                depth += 1;
-                if depth > 20000 {
+                tag_count += 1;
+                if tag_count > 20000 {
                     return Err(Error::limit("XML tag limit exceeded"));
                 }
             }
             Ok(Event::DocType(_)) => return Err(Error::invalid("DTD is unsupported")),
-            Ok(Event::Eof) => break,
+            Ok(Event::End(_)) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::invalid("unmatched EPUB XML end tag"))?;
+            }
+            Ok(Event::Eof) => {
+                if depth != 0 || roots != 1 {
+                    return Err(Error::invalid("incomplete EPUB XML"));
+                }
+                break;
+            }
+            Ok(Event::Text(t)) if depth == 0 && !t.as_ref().iter().all(u8::is_ascii_whitespace) => {
+                return Err(Error::invalid("text outside EPUB XML root"));
+            }
             Err(_) => return Err(Error::invalid("malformed EPUB XML")),
             _ => {}
         }

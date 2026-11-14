@@ -76,9 +76,9 @@ struct Reconcile {
     previous_reading_book: Option<ArtifactRef>,
 }
 pub fn describe() -> Value {
-    let profile = json!({"profile_id":"default","adapter_id":"whisperbook-document","adapter_version":"0.1.0","model_assets":[],"settings":{}});
+    let profile = json!({"profile_id":"default","adapter_id":"whisperbook-document","adapter_version":env!("CARGO_PKG_VERSION"),"model_assets":[],"settings":{}});
     let operations=[("document.capture",vec![],"source_snapshot"),("document.extract",vec!["source_snapshot"],"raw_book"),("document.prepare",vec!["raw_book"],"reading_book"),("document.reconcile",vec!["reading_book","corrections"],"reconciliation")].into_iter().map(|(id,inputs,output)|json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(|name|json!({"schema_id":format!("whisperbook.{name}"),"versions":[1]})).collect::<Vec<_>>(),"output_schema_versions":if matches!(id,"document.capture"|"document.extract"){vec![json!({"schema_id":"whisperbook.source_bytes","versions":[1]}),json!({"schema_id":format!("whisperbook.{output}"),"versions":[1]})]}else{vec![json!({"schema_id":format!("whisperbook.{output}"),"versions":[1]})]},"features":["document.capture.artifact","document.epub.spine","document.pdf.text","document.html.snapshot","document.source_map"],"languages":["en","fr"],"media_types":["text/plain","text/html","application/xhtml+xml","application/epub+zip","application/pdf"],"profiles":[profile]})).collect::<Vec<_>>();
-    json!({"wire_version":"1.0.0","adapter_id":"whisperbook-document","adapter_version":"0.1.0","operations":operations,"diagnostic":false})
+    json!({"wire_version":"1.0.0","adapter_id":"whisperbook-document","adapter_version":env!("CARGO_PKG_VERSION"),"operations":operations,"diagnostic":false})
 }
 /// Host-local execution controls. Cancellation is checked at operation boundaries.
 pub struct ExecutionContext {
@@ -147,7 +147,7 @@ pub fn execute_with_context(invocation: &Invocation, context: &ExecutionContext)
                 "completed",
                 None,
                 Some(
-                    json!({"input_dependencies":invocation.request.input_artifacts,"output_refs":refs,"coverage":{"status":coverage},"implementation_provenance":{"adapter_id":"whisperbook-document","adapter_version":"0.1.0","execution_profile":invocation.request.execution_profile,"diagnostic":false},"quality_observations":[]}),
+                    json!({"input_dependencies":invocation.request.input_artifacts,"output_refs":refs,"coverage":{"status":coverage},"implementation_provenance":{"adapter_id":"whisperbook-document","adapter_version":env!("CARGO_PKG_VERSION"),"execution_profile":invocation.request.execution_profile,"diagnostic":false},"quality_observations":[]}),
                 ),
                 None,
             )
@@ -184,7 +184,7 @@ fn run(i: &Invocation, path: &Path) -> Result<(Vec<ArtifactRef>, String)> {
     }
     let p = &r.execution_profile;
     if p.adapter_id != "whisperbook-document"
-        || p.adapter_version != "0.1.0"
+        || p.adapter_version != env!("CARGO_PKG_VERSION")
         || !p.settings.is_empty()
         || !p.model_assets.is_empty()
     {

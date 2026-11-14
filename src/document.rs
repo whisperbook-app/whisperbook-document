@@ -188,14 +188,26 @@ pub fn extract_book(store: &Store, source_ref: &ArtifactRef) -> Result<Vec<Artif
     }
     let bytes = store.read(&source.content)?;
     let units = extract::extract(&bytes, &source.media_type)?;
+    if units.iter().all(|u| u.text.trim().is_empty()) {
+        return Err(Error::new(
+            "unsupported_document",
+            "source has no extractable readable text",
+        ));
+    }
     let mut text = String::new();
     let mut source_units = Vec::new();
+    let mut roles = Vec::new();
     for unit in units {
         if !text.is_empty() {
             text.push('\u{000c}');
         }
         let start = text.len();
         text.push_str(&unit.text);
+        roles.extend(
+            unit.roles
+                .into_iter()
+                .map(|(r, role)| ((r.start + start)..(r.end + start), role)),
+        );
         source_units.push(SourceUnit {
             source_id: unit.source_id,
             range: ByteRange {
@@ -219,10 +231,28 @@ pub fn extract_book(store: &Store, source_ref: &ArtifactRef) -> Result<Vec<Artif
     if start < text.len() {
         blocks.push(raw_block(&text, start, text.len()));
     }
+    let mut role_spans = roles.iter().peekable();
+    let mut units = source_units.iter().peekable();
     for b in &mut blocks {
-        b.source_id = source_units
-            .iter()
-            .find(|u| b.source_range.start >= u.range.start && b.source_range.end <= u.range.end)
+        while role_spans
+            .peek()
+            .is_some_and(|(r, _)| r.end <= b.source_range.start)
+        {
+            role_spans.next();
+        }
+        b.role = role_spans
+            .peek()
+            .filter(|(r, _)| b.source_range.start >= r.start && b.source_range.end <= r.end)
+            .map(|(_, role)| role.clone());
+        while units
+            .peek()
+            .is_some_and(|u| u.range.end <= b.source_range.start)
+        {
+            units.next();
+        }
+        b.source_id = units
+            .peek()
+            .filter(|u| b.source_range.start >= u.range.start && b.source_range.end <= u.range.end)
             .map(|u| u.source_id.clone());
     }
     if blocks.len() > 100000 {
@@ -327,9 +357,17 @@ pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<A
     if language != raw.language {
         return Err(Error::invalid("prepare language differs from raw language"));
     }
+    let paginated =
+        source.contains('\u{000c}') || raw.source_units.iter().any(|u| u.page.is_some());
     let mut counts: HashMap<&str, usize> = HashMap::new();
-    for b in &raw.blocks {
-        *counts.entry(b.text.trim()).or_default() += 1;
+    if paginated {
+        for b in &raw.blocks {
+            let (first, last) = page_edges(&source, b);
+            // A repeated whole-page paragraph is content, not a running header/footer.
+            if first != last {
+                *counts.entry(b.text.trim()).or_default() += 1;
+            }
+        }
     }
     let mut blocks: Vec<ReadingBlock> = Vec::new();
     let mut source_map = Vec::new();
@@ -343,22 +381,18 @@ pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<A
             start: b.source_range.start + leading,
             end: b.source_range.start + leading + trimmed.len(),
         };
-        let page_edge = source[..b.source_range.start]
-            .rsplit('\u{000c}')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-            || source[b.source_range.end..]
-                .split('\u{000c}')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .is_empty();
-        let furniture = (page_edge
-            && trimmed.chars().all(|c| c.is_ascii_digit())
-            && trimmed.len() < 8)
-            || (page_edge && trimmed.len() < 100 && counts.get(trimmed).copied().unwrap_or(0) > 1);
+        let (first, last) = if paginated {
+            page_edges(&source, b)
+        } else {
+            (false, false)
+        };
+        let page_edge = first || last;
+        let furniture =
+            (page_edge && trimmed.chars().all(|c| c.is_ascii_digit()) && trimmed.len() < 8)
+                || (page_edge
+                    && first != last
+                    && trimmed.len() < 100
+                    && counts.get(trimmed).copied().unwrap_or(0) > 1);
         let mut role = if let Some(role) = b.role.as_deref() {
             if !matches!(
                 role,
@@ -527,6 +561,7 @@ pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<A
             });
         }
     }
+    remove_soft_hyphens(&mut blocks, &mut source_map);
     let chapters = chapter_structure(&blocks);
     let book = ReadingBook {
         schema_id: "whisperbook.reading_book".into(),
@@ -539,6 +574,56 @@ pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<A
         coverage: raw.coverage,
     };
     store.write_json("whisperbook.reading_book", &book)
+}
+/// Remove invisible discretionary hyphens while retaining exact copied-span maps.
+fn remove_soft_hyphens(blocks: &mut [ReadingBlock], maps: &mut Vec<MapSegment>) {
+    let mut by_block: HashMap<String, Vec<MapSegment>> = HashMap::new();
+    for map in maps.drain(..) {
+        by_block.entry(map.block_id.clone()).or_default().push(map);
+    }
+    for block in blocks {
+        let entries = by_block.remove(&block.block_id).unwrap_or_default();
+        if !block.text.contains('\u{00ad}') {
+            maps.extend(entries);
+            continue;
+        }
+        let old = std::mem::take(&mut block.text);
+        block.text = old.replace('\u{00ad}', "");
+        let mut removed = 0;
+        let mut cursor = 0;
+        for map in entries {
+            removed += old[cursor..map.reading_range.start]
+                .matches('\u{00ad}')
+                .count()
+                * '\u{00ad}'.len_utf8();
+            let text = &old[map.reading_range.start..map.reading_range.end];
+            let mut start = 0;
+            let boundaries = text
+                .char_indices()
+                .filter(|(_, c)| *c == '\u{00ad}')
+                .map(|(i, c)| (i, c.len_utf8()))
+                .chain(std::iter::once((text.len(), 0)));
+            for (end, skip) in boundaries {
+                if start < end {
+                    maps.push(MapSegment {
+                        block_id: map.block_id.clone(),
+                        raw_block_id: map.raw_block_id.clone(),
+                        reading_range: ByteRange {
+                            start: map.reading_range.start + start - removed,
+                            end: map.reading_range.start + end - removed,
+                        },
+                        raw_range: ByteRange {
+                            start: map.raw_range.start + start,
+                            end: map.raw_range.start + end,
+                        },
+                    });
+                }
+                removed += skip;
+                start = end + skip;
+            }
+            cursor = map.reading_range.end;
+        }
+    }
 }
 /// Chapter membership follows the prepared reading order. Headings stay in the
 /// reading book and in their chapter so consumers can choose whether to narrate them.
@@ -583,6 +668,23 @@ pub fn validate_language(language: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn page_edges(source: &str, block: &RawBlock) -> (bool, bool) {
+    (
+        source[..block.source_range.start]
+            .rsplit('\u{000c}')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        source[block.source_range.end..]
+            .split('\u{000c}')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+    )
 }
 
 fn clean_gap(source: &str, start: usize, end: usize, blocks: &[ReadingBlock]) -> String {

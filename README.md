@@ -1,6 +1,6 @@
 # whisperbook-document
 
-Independent Rust document processor, version 0.1.0 (MIT). No sibling runtime,
+Independent Rust document processor, version 1.0.0 (MIT). No sibling runtime,
 SDK, database or path dependency. This repository owns its DTOs and storage code.
 
 ## Run
@@ -36,7 +36,9 @@ returns an allocated UTF-8 JSONL string, released by `wb_document_free`.
   extraction reports partial coverage because images, visual layout and HTML
   boilerplate are not represented in the text.
 - `document.prepare`: retains all raw data and furniture blocks, excludes furniture
-  from chapter flow, proposes dialogue/heading roles, splits chapters at retained headings, joins wrapped lines and
+  from chapter flow, preserves explicit HTML headings and notes, proposes plain-text
+  dialogue/heading roles, splits a flat chapter list at retained headings, joins
+  wrapped lines and
   cross-page continuations, removes explicit soft hyphens, and removes hard line
   hyphens only for a small conservative EN/FR lexicon. Lexical `dit-il`,
   `bien-être`, `well-being` survive. Every copied span maps reading UTF-8 bytes to
@@ -68,9 +70,17 @@ text are bounded, but decompression memory and CPU inside that decoder are not
 hard-isolated. Hosts processing hostile PDFs should run the CLI under OS resource
 limits. Scanned/image-only, encrypted and unsupported PDFs return typed errors;
 OCR and exact visual reading order are not implemented. EPUB path traversal,
-external resources, non-XHTML spine members and DTDs are rejected. HTML extraction
-prefers article/main content and drops navigation/script/style furniture; it is a
-heuristic snapshot extractor. Role and hard-hyphen heuristics are deliberately
+external spine resources, non-XHTML spine members and DTDs are rejected.
+Package-relative parent paths and percent-encoded UTF-8 URI references resolve
+inside the archive. Duplicate manifest/spine IDs and incomplete XML are rejected.
+HTML extraction prefers article/main content, excludes scripts/styles/hidden text,
+and retains selected content with exact extracted-text role spans. Explicit
+front matter/TOC/page markers, table rows, navigation and running furniture are
+retained as reversible `furniture`; explicit footnotes are `note`. Tables have no
+reconstructed cell-layout semantics, and chapters are flat (h1–h6 in reading order),
+not an inferred hierarchy. Generic visual front matter and PDF table/note roles
+are not inferred. HTML extraction is a heuristic snapshot extractor. Role and
+hard-hyphen heuristics are deliberately
 limited; they are not linguistic or layout proof.
 
 ## Verification
@@ -84,7 +94,16 @@ cargo build --locked --release
 
 Tests cover authored EN/FR Unicode, exact source fidelity, map ranges, cross-page
 and lexical hyphens, reversible page furniture, EPUB spine ordering and malformed
-archives, actual PDF text, reanchoring uncertainty and split placement, explicit
+archives, actual PDF text, EN/FR binary EPUB/PDF full Invocation pipelines, inline
+word and punctuation
+fidelity, hidden text, semantic roles, safe archive URI resolution, malformed XML,
+inline soft-hyphen maps, reanchoring uncertainty and split placement, explicit
 transitive access, tamper detection, restart behavior, protocol events and host
 cancellation/resource controls. No narration model, OCR or visual-layout quality
 claim is made.
+
+Authored binary fixtures live in `tests/fixtures/`; regenerate with
+`python3 tests/fixtures/generate.py`. They contain no downloaded/private book text.
+All five PDF fixture pages have been rendered and visually checked. The
+image-only fixture returns a typed `unsupported` result explaining that OCR is
+not implemented, while its captured source bytes remain available.
