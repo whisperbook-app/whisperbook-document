@@ -60,16 +60,41 @@ pub fn validate_reading(store: &Store, reading: &ReadingBook) -> Result<(RawBook
     }
     Ok((raw, source))
 }
+/// Reconcile reads block text only to anchor corrections, so it accepts a reading_book of
+/// version 1 or 2; language tags play no part in placement. Version 1 forbids them and
+/// version 2 ranges must be valid, as in the schema.
+fn read_reading_book(store: &Store, r: &ArtifactRef) -> Result<ReadingBook> {
+    let book: ReadingBook = store.json_versions(r, "whisperbook.reading_book", &[1, 2])?;
+    for block in &book.blocks {
+        if r.schema_version == 1 && (block.language.is_some() || !block.language_ranges.is_empty())
+        {
+            return Err(Error::invalid(
+                "reading_book version 1 forbids language tags",
+            ));
+        }
+        let mut previous_end = 0;
+        for item in &block.language_ranges {
+            item.range.slice(&block.text)?;
+            if item.range.start < previous_end || item.range.start >= item.range.end {
+                return Err(Error::invalid(
+                    "language ranges must ascend and be nonempty",
+                ));
+            }
+            previous_end = item.range.end;
+        }
+    }
+    Ok(book)
+}
 pub fn reconcile(
     store: &Store,
     reading_ref: &ArtifactRef,
     corrections_ref: &ArtifactRef,
     previous_ref: Option<&ArtifactRef>,
 ) -> Result<ArtifactRef> {
-    let reading: ReadingBook = store.json(reading_ref, "whisperbook.reading_book")?;
+    let reading = read_reading_book(store, reading_ref)?;
     let (raw, source) = validate_reading(store, &reading)?;
     let previous = if let Some(r) = previous_ref {
-        let b: ReadingBook = store.json(r, "whisperbook.reading_book")?;
+        let b = read_reading_book(store, r)?;
         let (rb, text) = validate_reading(store, &b)?;
         Some((rb, text))
     } else {

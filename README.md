@@ -1,6 +1,6 @@
 # whisperbook-document
 
-Independent Rust document processor, version 1.0.0 (MIT). No sibling runtime,
+Independent Rust document processor, version 1.1.0 (MIT). No sibling runtime,
 SDK, database or path dependency. This repository owns its DTOs and storage code.
 
 ## Run
@@ -47,6 +47,19 @@ returns an allocated UTF-8 JSONL string, released by `wb_document_free`.
   `bien-être`, `well-being` survive. Every copied span maps reading UTF-8 bytes to
   exact raw block UTF-8 bytes; inserted spaces and removed hyphens are represented
   by gaps in the map. Roles and excluded text remain reversible through `raw_book`.
+  With the required feature `reading.block_language.v1` it emits `reading_book`
+  version 2 instead (without the feature, output is byte-identical to 1.0.0). A block
+  may carry `language`, and a quoted passage (`« … »`, `“ … ”`, `" … "`) inside a block
+  may carry `language_ranges`; both are omitted when they equal the enclosing/book
+  language. Document owns detection, scoped to `en`/`fr`, dependency-free and
+  deterministic (`src/language.rs`): text is tagged only with at least six words,
+  at least three function-word hits making up a quarter of the words, and no evidence
+  at all for the book language or a third language; everything else stays untagged.
+  Any change to that detector changes results, so it changes the adapter version, which
+  is part of `execution_profile` and therefore of every derivation key; tests pin this.
+  `document.reconcile` reads reading_book versions 1 and 2 (block text only; language
+  tags do not affect placement). Requests pinned to adapter_version 1.0.0 still work and
+  produce identical version-1 output; under that profile the feature is `unsupported`.
 - `document.reconcile`: validates source anchors and context, maps stable source
   ranges through split/merged reading blocks, and returns multiple placement
   segments when needed. With explicitly granted `previous_reading_book`, changed

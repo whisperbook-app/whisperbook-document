@@ -1,6 +1,7 @@
 //! Independent Whisperbook document processor. Portable requests never carry filesystem paths.
 pub mod document;
 pub mod extract;
+mod language;
 pub mod protocol;
 mod reconcile;
 pub mod store;
@@ -75,10 +76,86 @@ struct Reconcile {
     corrections: ArtifactRef,
     previous_reading_book: Option<ArtifactRef>,
 }
+/// Feature token for per-block language (reading_book version 2); advertised by and valid
+/// for `document.prepare` only.
+pub const BLOCK_LANGUAGE_FEATURE: &str = "reading.block_language.v1";
+const BASE_FEATURES: &[&str] = &[
+    "document.capture.artifact",
+    "document.epub.spine",
+    "document.pdf.text",
+    "document.html.snapshot",
+    "document.source_map",
+];
+fn feature_supported(operation_id: &str, feature: &str) -> bool {
+    BASE_FEATURES.contains(&feature)
+        || (feature == BLOCK_LANGUAGE_FEATURE && operation_id == "document.prepare")
+}
+/// Adapter version before block language existed. Its version-1 output is byte-identical to
+/// the current one, so requests pinned to it keep working; it never had the detector, so
+/// it cannot carry the block-language feature.
+pub const PRIOR_ADAPTER_VERSION: &str = "1.0.0";
+fn profile_for(adapter_version: &str) -> Value {
+    json!({"profile_id":"default","adapter_id":"whisperbook-document","adapter_version":adapter_version,"model_assets":[],"settings":{}})
+}
 pub fn describe() -> Value {
-    let profile = json!({"profile_id":"default","adapter_id":"whisperbook-document","adapter_version":env!("CARGO_PKG_VERSION"),"model_assets":[],"settings":{}});
-    let operations=[("document.capture",vec![],"source_snapshot"),("document.extract",vec!["source_snapshot"],"raw_book"),("document.prepare",vec!["raw_book"],"reading_book"),("document.reconcile",vec!["reading_book","corrections"],"reconciliation")].into_iter().map(|(id,inputs,output)|json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(|name|json!({"schema_id":format!("whisperbook.{name}"),"versions":[1]})).collect::<Vec<_>>(),"output_schema_versions":if matches!(id,"document.capture"|"document.extract"){vec![json!({"schema_id":"whisperbook.source_bytes","versions":[1]}),json!({"schema_id":format!("whisperbook.{output}"),"versions":[1]})]}else{vec![json!({"schema_id":format!("whisperbook.{output}"),"versions":[1]})]},"features":["document.capture.artifact","document.epub.spine","document.pdf.text","document.html.snapshot","document.source_map"],"languages":["en","fr"],"media_types":["text/plain","text/html","application/xhtml+xml","application/epub+zip","application/pdf"],"profiles":[profile]})).collect::<Vec<_>>();
-    json!({"wire_version":"1.0.0","adapter_id":"whisperbook-document","adapter_version":env!("CARGO_PKG_VERSION"),"operations":operations,"diagnostic":false})
+    // Current profile first, prior second. The capability schema has no way to say that a
+    // feature is only available under one profile; `run` enforces it.
+    let profiles = [
+        profile_for(env!("CARGO_PKG_VERSION")),
+        profile_for(PRIOR_ADAPTER_VERSION),
+    ];
+    let schema = |name: &str, versions: &[u32]| json!({"schema_id":format!("whisperbook.{name}"),"versions":versions});
+    let operations = [
+        ("document.capture", vec![], "source_snapshot"),
+        ("document.extract", vec!["source_snapshot"], "raw_book"),
+        ("document.prepare", vec!["raw_book"], "reading_book"),
+        (
+            "document.reconcile",
+            vec!["reading_book", "corrections"],
+            "reconciliation",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, inputs, output)| {
+        let mut outputs = Vec::new();
+        if matches!(id, "document.capture" | "document.extract") {
+            outputs.push(schema("source_bytes", &[1]));
+        }
+        // Version 2 is produced only for a request that requires the block-language feature.
+        outputs.push(schema(
+            output,
+            if id == "document.prepare" { &[1, 2] } else { &[1] },
+        ));
+        let mut features = BASE_FEATURES.to_vec();
+        if id == "document.prepare" {
+            features.push(BLOCK_LANGUAGE_FEATURE);
+        }
+        json!({
+            "operation_id": id,
+            "operation_versions": [1],
+            "input_schema_versions": inputs
+                .into_iter()
+                // Reconcile reads block text only, so it reads either reading_book version.
+                .map(|name| {
+                    schema(
+                        name,
+                        if id == "document.reconcile" && name == "reading_book" {
+                            &[1, 2]
+                        } else {
+                            &[1]
+                        },
+                    )
+                })
+                .collect::<Vec<_>>(),
+            "output_schema_versions": outputs,
+            "features": features,
+            "languages": ["en", "fr"],
+            "media_types": ["text/plain", "text/html", "application/xhtml+xml", "application/epub+zip", "application/pdf"],
+            "profiles": profiles,
+        })
+    })
+    .collect::<Vec<_>>();
+    json!({"wire_version":"1.2.0","adapter_id":"whisperbook-document","adapter_version":env!("CARGO_PKG_VERSION"),"operations":operations,"diagnostic":false})
 }
 /// Host-local execution controls. Cancellation is checked at operation boundaries.
 pub struct ExecutionContext {
@@ -147,7 +224,7 @@ pub fn execute_with_context(invocation: &Invocation, context: &ExecutionContext)
                 "completed",
                 None,
                 Some(
-                    json!({"input_dependencies":invocation.request.input_artifacts,"output_refs":refs,"coverage":{"status":coverage},"implementation_provenance":{"adapter_id":"whisperbook-document","adapter_version":env!("CARGO_PKG_VERSION"),"execution_profile":invocation.request.execution_profile,"diagnostic":false},"quality_observations":[]}),
+                    json!({"input_dependencies":invocation.request.input_artifacts,"output_refs":refs,"coverage":{"status":coverage},"implementation_provenance":{"adapter_id":"whisperbook-document","adapter_version":invocation.request.execution_profile.adapter_version,"execution_profile":invocation.request.execution_profile,"diagnostic":false},"quality_observations":[]}),
                 ),
                 None,
             )
@@ -184,7 +261,7 @@ fn run(i: &Invocation, path: &Path) -> Result<(Vec<ArtifactRef>, String)> {
     }
     let p = &r.execution_profile;
     if p.adapter_id != "whisperbook-document"
-        || p.adapter_version != env!("CARGO_PKG_VERSION")
+        || ![env!("CARGO_PKG_VERSION"), PRIOR_ADAPTER_VERSION].contains(&p.adapter_version.as_str())
         || !p.settings.is_empty()
         || !p.model_assets.is_empty()
     {
@@ -193,17 +270,10 @@ fn run(i: &Invocation, path: &Path) -> Result<(Vec<ArtifactRef>, String)> {
             "profile adapter/version/settings/model assets unsupported",
         ));
     }
-    const FEATURES: &[&str] = &[
-        "document.capture.artifact",
-        "document.epub.spine",
-        "document.pdf.text",
-        "document.html.snapshot",
-        "document.source_map",
-    ];
-    if r.required_features
-        .iter()
-        .any(|f| !FEATURES.contains(&f.as_str()))
-    {
+    if r.required_features.iter().any(|f| {
+        !feature_supported(&r.operation_id, f)
+            || (f == BLOCK_LANGUAGE_FEATURE && p.adapter_version == PRIOR_ADAPTER_VERSION)
+    }) {
         return Err(Error::new(
             "unsupported_feature",
             "required feature unsupported",
@@ -244,7 +314,16 @@ fn run(i: &Invocation, path: &Path) -> Result<(Vec<ArtifactRef>, String)> {
         }
         "document.prepare" => {
             let p: Prepare = serde_json::from_value(r.payload.clone())?;
-            vec![document::prepare(&store, &p.raw_book, &p.language)?]
+            let block_language = r
+                .required_features
+                .iter()
+                .any(|f| f == BLOCK_LANGUAGE_FEATURE);
+            vec![document::prepare_with(
+                &store,
+                &p.raw_book,
+                &p.language,
+                block_language,
+            )?]
         }
         "document.reconcile" => {
             let p: Reconcile = serde_json::from_value(r.payload.clone())?;

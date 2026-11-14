@@ -68,9 +68,28 @@ impl Store {
         }
         Ok(bytes)
     }
+    /// Read a JSON artifact this operation understands at version 1 only.
     pub fn json<T: DeserializeOwned>(&self, r: &ArtifactRef, schema: &str) -> Result<T> {
-        if r.schema_id != schema || r.schema_version != 1 || r.media_type != "application/json" {
+        self.json_versions(r, schema, &[1])
+    }
+    /// Read a JSON artifact whose version is one of `accepted`. Each reader names the
+    /// versions it understands; nothing widens by default.
+    pub fn json_versions<T: DeserializeOwned>(
+        &self,
+        r: &ArtifactRef,
+        schema: &str,
+        accepted: &[u32],
+    ) -> Result<T> {
+        if r.schema_id != schema || r.media_type != "application/json" {
             return Err(Error::invalid("unexpected artifact type"));
+        }
+        if !accepted.contains(&r.schema_version) {
+            // Newer artifact versions (e.g. a version-2 reading_book) are well formed but not
+            // understood by this reader; the contract requires a typed unsupported error.
+            return Err(Error::new(
+                "unsupported_version",
+                "artifact schema version is not supported by this operation",
+            ));
         }
         let bytes = self.read(r)?;
         let v: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -80,7 +99,7 @@ impl Store {
                 "JSON artifact must use RFC8785 canonical bytes",
             ));
         }
-        if v["schema_id"] != schema || v["schema_version"] != 1 {
+        if v["schema_id"] != schema || v["schema_version"] != r.schema_version {
             return Err(Error::new(
                 "invalid_artifact",
                 "JSON schema envelope mismatch",
@@ -128,12 +147,21 @@ impl Store {
         Ok(())
     }
     pub fn write(&self, schema: &str, media: &str, bytes: &[u8]) -> Result<ArtifactRef> {
+        self.write_versioned(schema, 1, media, bytes)
+    }
+    pub fn write_versioned(
+        &self,
+        schema: &str,
+        version: u32,
+        media: &str,
+        bytes: &[u8],
+    ) -> Result<ArtifactRef> {
         if bytes.len() > MAX_BYTES {
             return Err(Error::limit("output exceeds 32 MiB"));
         }
         let r = ArtifactRef {
             schema_id: schema.into(),
-            schema_version: 1,
+            schema_version: version,
             sha256: digest(bytes),
             media_type: media.into(),
             byte_length: bytes.len() as u64,
@@ -176,11 +204,28 @@ impl Store {
         Ok(r)
     }
     pub fn write_json<T: Serialize>(&self, schema: &str, value: &T) -> Result<ArtifactRef> {
-        self.write(schema, "application/json", &serde_jcs::to_vec(value)?)
+        self.write_json_versioned(schema, 1, value)
+    }
+    pub fn write_json_versioned<T: Serialize>(
+        &self,
+        schema: &str,
+        version: u32,
+        value: &T,
+    ) -> Result<ArtifactRef> {
+        self.write_versioned(
+            schema,
+            version,
+            "application/json",
+            &serde_jcs::to_vec(value)?,
+        )
     }
 }
 pub fn validate_ref(r: &ArtifactRef) -> Result<()> {
-    if r.schema_version != 1
+    // Structural check only. Version 2 exists for exactly one artifact, the block-language
+    // reading_book; which versions an operation understands is decided by `Store::json`.
+    let known_version = r.schema_version == 1
+        || (r.schema_version == 2 && r.schema_id == "whisperbook.reading_book");
+    if !known_version
         || r.sha256.len() != 64
         || !r
             .sha256
