@@ -378,6 +378,50 @@ pub struct PrepareOptions {
     /// Project Gutenberg French texts) or an en dash is a dialogue block. The text is
     /// untouched; only the role differs. Adapter 1.0.0 never had this rule.
     pub ascii_dash_dialogue: bool,
+    /// Adapter 1.1.0 and later: in a hard-wrapped plain-text source, a line break inside a
+    /// paragraph (no blank line) is a wrap, not a block boundary: the next line joins the
+    /// block and takes its role, whatever the punctuation before it or the case after it.
+    /// Adapter 1.0.0 joined only a lowercase line after one without terminal punctuation.
+    pub join_wrapped_lines: bool,
+}
+/// A line followed by another with no blank line between is a wrapped line when it reaches
+/// this share of the wrap width.
+const WRAPPED_LINE_PERCENT: usize = 70;
+/// A source is hard-wrapped when at least `HARD_WRAPPED_SHARE` percent of its lines that are
+/// followed by another line reach `HARD_WRAPPED_FILL` percent of the wrap width. Wrapped
+/// prose fills its lines almost to the edge (about 99 percent do in the two corpus books);
+/// verse, lists, letters and one-line paragraphs do not.
+const HARD_WRAPPED_FILL: usize = 85;
+const HARD_WRAPPED_SHARE: usize = 80;
+/// Fewest lines followed by another line needed to call a source hard-wrapped.
+const MIN_WRAPPED_EVIDENCE: usize = 4;
+/// Plausible hard-wrap widths, in characters. Beyond them lines are paragraphs, not wraps.
+const WRAP_WIDTHS: std::ops::RangeInclusive<usize> = 40..=120;
+/// For a hard-wrapped plain-text source, the length in characters from which a line that is
+/// followed by another one with no blank line between is a wrapped line. The width is the
+/// 95th percentile of the line lengths; `None` when the source is not hard-wrapped.
+fn wrapped_line_threshold(source: &str) -> Option<usize> {
+    let lines: Vec<usize> = source
+        .split('\n')
+        .map(|l| l.trim_end().chars().count())
+        .collect();
+    let mut lengths: Vec<usize> = lines.iter().copied().filter(|n| *n > 0).collect();
+    lengths.sort_unstable();
+    let width = *lengths.get(lengths.len().saturating_sub(1) * 95 / 100)?;
+    if !WRAP_WIDTHS.contains(&width) {
+        return None;
+    }
+    let followed: Vec<usize> = lines
+        .windows(2)
+        .filter(|w| w[0] > 0 && w[1] > 0)
+        .map(|w| w[0])
+        .collect();
+    let filled = followed
+        .iter()
+        .filter(|n| **n * 100 >= width * HARD_WRAPPED_FILL)
+        .count();
+    (followed.len() >= MIN_WRAPPED_EVIDENCE && filled * 100 >= followed.len() * HARD_WRAPPED_SHARE)
+        .then_some(width * WRAPPED_LINE_PERCENT / 100)
 }
 /// True when the trimmed block text opens with a dialogue dash written as two ASCII
 /// hyphens (not a `---` rule or separator) or an en dash.
@@ -397,6 +441,7 @@ pub fn prepare_with(
     let PrepareOptions {
         block_language,
         ascii_dash_dialogue,
+        join_wrapped_lines,
     } = options;
     validate_language(language)?;
     let raw: RawBook = store.json(raw_ref, "whisperbook.raw_book")?;
@@ -406,6 +451,16 @@ pub fn prepare_with(
     }
     let paginated =
         source.contains('\u{000c}') || raw.source_units.iter().any(|u| u.page.is_some());
+    // Only plain text carries its paragraphs as blank lines; HTML, EPUB and PDF text does not.
+    let wrapped_threshold = if join_wrapped_lines && !paginated {
+        let snapshot: SourceSnapshot =
+            store.json(&raw.source_snapshot, "whisperbook.source_snapshot")?;
+        (snapshot.media_type == "text/plain")
+            .then(|| wrapped_line_threshold(&source))
+            .flatten()
+    } else {
+        None
+    };
     let mut counts: HashMap<&str, usize> = HashMap::new();
     if paginated {
         for b in &raw.blocks {
@@ -463,6 +518,29 @@ pub fn prepare_with(
             "narration"
         };
         let previous_index = blocks.iter().rposition(|b| b.role != "furniture");
+        // The previous line is filled to the wrap width and no blank line follows it: this
+        // line continues its paragraph, whatever it starts with.
+        let wraps = previous_index.is_some_and(|index| {
+            let prev = &blocks[index];
+            let prev_end = prev.source_ranges.last().unwrap().end;
+            let gap = clean_gap(&source, prev_end, range.start, &blocks);
+            let line_start = source[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+            b.role.is_none()
+                && role != "heading"
+                && matches!(prev.role.as_str(), "narration" | "dialogue")
+                && wrapped_threshold
+                    .is_some_and(|min| source[line_start..prev_end].chars().count() >= min)
+                && gap.chars().all(char::is_whitespace)
+                && gap.matches('\n').count() == 1
+                && !gap.contains('\u{000c}')
+        });
+        if wraps {
+            role = if blocks[previous_index.unwrap()].role == "dialogue" {
+                "dialogue"
+            } else {
+                "narration"
+            };
+        }
         if role == "narration"
             && let Some(index) = previous_index
         {
@@ -545,11 +623,13 @@ pub fn prepare_with(
                     !prev.text.ends_with(['.', '!', '?', ':', ';', '»', '”']) && lower;
                 if gap.chars().all(char::is_whitespace)
                     && (gap.matches('\n').count() <= 1 || gap.contains('\u{000c}'))
-                    && (soft || hard || continuation)
+                    && (soft || hard || continuation || wraps)
                 {
                     Some(if soft || hard {
                         1
-                    } else if prev.text.ends_with('-') {
+                    } else if prev.text.ends_with('-')
+                        && (continuation || !prev.text.ends_with("--"))
+                    {
                         2
                     } else {
                         0

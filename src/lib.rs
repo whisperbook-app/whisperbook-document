@@ -352,6 +352,7 @@ fn run(i: &Invocation, path: &Path) -> Result<(Vec<ArtifactRef>, String)> {
             let options = document::PrepareOptions {
                 block_language,
                 ascii_dash_dialogue: r.execution_profile.adapter_version != PRIOR_ADAPTER_VERSION,
+                join_wrapped_lines: r.execution_profile.adapter_version != PRIOR_ADAPTER_VERSION,
             };
             vec![document::prepare_with(
                 &store,
