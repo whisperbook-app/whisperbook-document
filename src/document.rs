@@ -409,27 +409,50 @@ fn validate_raw_with_control(
 }
 /// Version-1 preparation: one book language, byte-identical to releases before block language.
 pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<ArtifactRef> {
-    prepare_with(store, raw_ref, language, false)
+    prepare_with(store, raw_ref, language, PrepareOptions::default())
 }
-/// With `block_language` (feature `reading.block_language.v1`) the output is reading_book
-/// version 2 whose blocks may carry a language and quoted-passage language ranges.
+/// Request-derived switches for `prepare_with`. Each one changes output bytes, so each is
+/// decided by the request (feature or pinned adapter version), never by global state.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrepareOptions {
+    /// Feature `reading.block_language.v1`: the output is reading_book version 2 whose
+    /// blocks may carry a language and quoted-passage language ranges.
+    pub block_language: bool,
+    /// Adapter 1.1.0 and later: a block opening with an ASCII `--` dialogue dash (as in
+    /// Project Gutenberg French texts) or an en dash is a dialogue block. The text is
+    /// untouched; only the role differs. Adapter 1.0.0 never had this rule.
+    pub ascii_dash_dialogue: bool,
+}
+/// True when the trimmed block text opens with a dialogue dash written as two ASCII
+/// hyphens (not a `---` rule or separator) or an en dash.
+fn opens_with_dash_dialogue(trimmed: &str) -> bool {
+    trimmed.starts_with('–')
+        || trimmed
+            .strip_prefix("--")
+            .is_some_and(|rest| !rest.starts_with('-'))
+}
+/// Preparation with request-derived options; `prepare` is the all-off default.
 pub fn prepare_with(
     store: &Store,
     raw_ref: &ArtifactRef,
     language: &str,
-    block_language: bool,
+    options: PrepareOptions,
 ) -> Result<ArtifactRef> {
-    prepare_with_control(store, raw_ref, language, block_language, &Control::none())
+    prepare_with_control(store, raw_ref, language, options, &Control::none())
 }
 /// `prepare_with` under host-local cancellation.
 pub fn prepare_with_control(
     store: &Store,
     raw_ref: &ArtifactRef,
     language: &str,
-    block_language: bool,
+    options: PrepareOptions,
     control: &Control<'_>,
 ) -> Result<ArtifactRef> {
     control.check()?;
+    let PrepareOptions {
+        block_language,
+        ascii_dash_dialogue,
+    } = options;
     validate_language(language)?;
     let raw: RawBook = store.json(raw_ref, "whisperbook.raw_book")?;
     let source = validate_raw_with_control(store, &raw, control)?;
@@ -484,7 +507,9 @@ pub fn prepare_with_control(
             role
         } else if furniture {
             "furniture"
-        } else if trimmed.starts_with(['—', '«', '“', '"']) {
+        } else if trimmed.starts_with(['—', '«', '“', '"'])
+            || (ascii_dash_dialogue && opens_with_dash_dialogue(trimmed))
+        {
             "dialogue"
         } else if trimmed.starts_with("# ")
             || trimmed.starts_with("Chapter ")
