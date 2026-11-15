@@ -1,6 +1,6 @@
 # whisperbook-document
 
-Independent Rust document processor, version 1.1.0 (MIT). No sibling runtime,
+Independent Rust document processor, version 1.2.0 (MIT). No sibling runtime,
 SDK, database or path dependency. This repository owns its DTOs and storage code.
 
 ## Run
@@ -33,7 +33,8 @@ contiguous execution/attempt sequence. Progress uses normative top-level `done`,
 `total` and `message`; PDF progress starts at zero and counts every page, including
 empty pages. Extraction reaching 100% does not mean preparation or import is ready.
 The original C entry point and free function are unchanged. Execution profiles
-must pin implementation version `1.1.0`; the wire and artifact schemas remain v1.
+pin implementation version `1.2.0`, or `1.1.0` for the unchanged version-1 output of
+that release; `1.0.0` is not accepted. The v1 wire and artifact schemas are unchanged.
 
 ## Implemented operations
 
@@ -61,7 +62,7 @@ must pin implementation version `1.1.0`; the wire and artifact schemas remain v1
   exact raw block UTF-8 bytes; inserted spaces and removed hyphens are represented
   by gaps in the map. Roles and excluded text remain reversible through `raw_book`.
   With the required feature `reading.block_language.v1` it emits `reading_book`
-  version 2 instead (without the feature, output is byte-identical to 1.0.0). A block
+  version 2 instead (without the feature the output stays version 1). A block
   may carry `language`, and a quoted passage (`« … »`, `“ … ”`, `" … "`) inside a block
   may carry `language_ranges`; both are omitted when they equal the enclosing/book
   language. Document owns detection, scoped to `en`/`fr`, dependency-free and
@@ -71,8 +72,11 @@ must pin implementation version `1.1.0`; the wire and artifact schemas remain v1
   Any change to that detector changes results, so it changes the adapter version, which
   is part of `execution_profile` and therefore of every derivation key; tests pin this.
   `document.reconcile` reads reading_book versions 1 and 2 (block text only; language
-  tags do not affect placement). Requests pinned to adapter_version 1.0.0 still work and
+  tags do not affect placement). Requests pinned to adapter_version 1.1.0 still work and
   produce identical version-1 output; under that profile the feature is `unsupported`.
+  Two preparation rules apply under adapter 1.2.0 only: a paragraph opening with an ASCII
+  `--` or an en dash is dialogue, and a line break inside a hard-wrapped plain-text
+  paragraph is not a block boundary.
 - `document.reconcile`: validates source anchors and context, maps stable source
   ranges through split/merged reading blocks, and returns multiple placement
   segments when needed. With explicitly granted `previous_reading_book`, changed

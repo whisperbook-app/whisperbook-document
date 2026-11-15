@@ -11,7 +11,8 @@ use whisperbook_document::{execute, protocol::*};
 const FEATURE: &str = "reading.block_language.v1";
 
 /// Digest of the version-1 reading_book that the corpus below produced before this
-/// feature existed (computed with the 1.0.0 code base). Without the feature the output
+/// feature existed (computed with the 1.0.0 code base; release 1.1.0 produces the same
+/// bytes, which the prior-version test below holds it to). Without the feature the output
 /// must stay byte-for-byte identical.
 const V1_CORPUS_DIGEST_FR: &str =
     "147eb610ebd5a6db3f23cfe686f04eef10d7c69ed74e4f1e9067440be5233979";
@@ -21,7 +22,7 @@ const V1_CORPUS_DIGEST_EN: &str =
 /// change the detector (or anything else that changes version-2 bytes) the digests
 /// change; results of the old detector must not be reused, so the crate version has to
 /// change with them. Update all three together.
-const PINNED_VERSION: &str = "1.1.0";
+const PINNED_VERSION: &str = "1.2.0";
 const V2_CORPUS_DIGEST_FR: &str =
     "fcb68c2910f192960be8fd58464d82ab280c8ad06ffc984e20d9b3e805494e9f";
 const V2_CORPUS_DIGEST_EN: &str =
@@ -158,8 +159,9 @@ const ENGLISH_BOOK: &[Case] = &[
     plain("El hombre de la casa está en el jardín con los niños y las flores."),
 ];
 
-/// The adapter version before block language; hosts pinned to it must keep working.
-const PRIOR_VERSION: &str = "1.0.0";
+/// The released adapter version before block language; hosts pinned to it must keep
+/// working. 1.0.0 is no longer accepted: release 1.1.0 stopped accepting it.
+const PRIOR_VERSION: &str = "1.1.0";
 
 struct Pipeline {
     dir: tempfile::TempDir,
@@ -690,13 +692,17 @@ fn prior_adapter_version_cannot_produce_tagged_output() {
             .unwrap_err(),
         "unsupported"
     );
-    let mut unknown = Pipeline::pinned_to("0.9.0");
-    assert_eq!(
-        unknown
-            .step("document.capture", json!({}), &[])
-            .unwrap_err(),
-        "unsupported"
-    );
+    // Neither an unknown version nor the retired 1.0.0 is accepted.
+    for version in ["0.9.0", "1.0.0"] {
+        let mut unknown = Pipeline::pinned_to(version);
+        assert_eq!(
+            unknown
+                .step("document.capture", json!({}), &[])
+                .unwrap_err(),
+            "unsupported",
+            "{version}"
+        );
+    }
 }
 
 #[test]
@@ -973,7 +979,7 @@ fn artifact_version_the_reader_does_not_advertise_is_unsupported_before_bytes_ar
 /// Project Gutenberg French dialogue: the dash is two ASCII hyphens. Rules (`---`, `----`)
 /// and a single hyphen are not dialogue.
 const ASCII_DASH_TEXT: &str = "Chapitre I\n\n--Bonjour, dit Dantès.\n\n\u{2013}Salut, répondit-il.\n\n---\n\n----\n\n-Un tiret simple.\n\nLe soir tombait sur Marseille.\n\n-- Eh bien, reprit-il.";
-/// Digest of the version-1 reading_book of `ASCII_DASH_TEXT` under adapter 1.0.0, taken
+/// Digest of the version-1 reading_book of `ASCII_DASH_TEXT` under the prior adapter (1.0.0 code base), taken
 /// before the ASCII-dash rule existed. It must never change.
 const ASCII_DASH_V1_DIGEST_PRIOR: &str =
     "035d8f6c0db7f67c3ffe87e7b030867cf96131f588c4c61694b7a120c6ffea7c";
@@ -1011,7 +1017,7 @@ fn ascii_dash_opens_dialogue_from_adapter_1_1_0_only_and_never_changes_text() {
     assert_eq!(texts(&old_blocks), expected_texts);
     assert_eq!(texts(&new_blocks), expected_texts);
     assert_eq!(texts(&roles_and_texts(&new_tagged.value)), expected_texts);
-    // 1.0.0: today's roles, only the heading is special.
+    // Prior version: the old roles, only the heading is special.
     let old_roles: Vec<&str> = old_blocks.iter().map(|b| b.0.as_str()).collect();
     assert_eq!(
         old_roles,
@@ -1026,7 +1032,7 @@ fn ascii_dash_opens_dialogue_from_adapter_1_1_0_only_and_never_changes_text() {
             "narration"
         ]
     );
-    // 1.1.0: `--` and the en dash open dialogue; `---`, `----`, `-x` do not.
+    // Current version: `--` and the en dash open dialogue; `---`, `----`, `-x` do not.
     let new_roles: Vec<&str> = new_blocks.iter().map(|b| b.0.as_str()).collect();
     assert_eq!(
         new_roles,
@@ -1043,7 +1049,7 @@ fn ascii_dash_opens_dialogue_from_adapter_1_1_0_only_and_never_changes_text() {
     );
     // The roles of the tagged book are the same as the untagged one's.
     assert_eq!(roles_and_texts(&new_tagged.value), new_blocks);
-    // 1.0.0 bytes are pinned, so the rule cannot leak into the prior version.
+    // The prior bytes are pinned, so the rule cannot leak into the prior version.
     assert_eq!(old.reference.sha256, ASCII_DASH_V1_DIGEST_PRIOR);
     assert_ne!(old.reference.sha256, new.reference.sha256);
 }
@@ -1157,7 +1163,8 @@ fn hard_wrapped_paragraph_is_one_block_from_adapter_1_1_0_even_after_a_title() {
     assert_blocks_are_exact_slices_of(WRAPPED_FR, &book);
 }
 
-/// Digests of the 1.0.0 output of the wrapped fixtures, taken before the wrap rule existed.
+/// Digests of the prior output of the wrapped fixtures, taken with the 1.0.0 code base
+/// before the wrap rule existed.
 const WRAPPED_EN_V1_DIGEST_PRIOR: &str =
     "613fc23f39aa07e413b5d83a28d9e516f83d80cdcb01671e5141341f95bdd30c";
 const WRAPPED_FR_V1_DIGEST_PRIOR: &str =
@@ -1219,7 +1226,7 @@ while.\n\n";
     assert!(texts.iter().any(|t| t.contains("of Mrs. Bennet perhaps")));
 
     // A text with one line per paragraph and no blank lines is not hard-wrapped at all:
-    // 1.1.0 reads it exactly as 1.0.0 does.
+    // the current version reads it exactly as the prior one does.
     let single = "Il entra.\n\"Bonjour\", dit-il.\nElle ne r\u{e9}pondit pas et regarda la fen\u{ea}tre un long moment.\nPuis il sortit.\nM.\nDupont arriva.\n";
     let text = single.repeat(4);
     let raw = current.raw_book(&text, "fr");

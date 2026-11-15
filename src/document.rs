@@ -418,14 +418,14 @@ pub struct PrepareOptions {
     /// Feature `reading.block_language.v1`: the output is reading_book version 2 whose
     /// blocks may carry a language and quoted-passage language ranges.
     pub block_language: bool,
-    /// Adapter 1.1.0 and later: a block opening with an ASCII `--` dialogue dash (as in
+    /// Adapter 1.2.0 and later: a block opening with an ASCII `--` dialogue dash (as in
     /// Project Gutenberg French texts) or an en dash is a dialogue block. The text is
-    /// untouched; only the role differs. Adapter 1.0.0 never had this rule.
+    /// untouched; only the role differs. Earlier adapters never had this rule.
     pub ascii_dash_dialogue: bool,
-    /// Adapter 1.1.0 and later: in a hard-wrapped plain-text source, a line break inside a
+    /// Adapter 1.2.0 and later: in a hard-wrapped plain-text source, a line break inside a
     /// paragraph (no blank line) is a wrap, not a block boundary: the next line joins the
     /// block and takes its role, whatever the punctuation before it or the case after it.
-    /// Adapter 1.0.0 joined only a lowercase line after one without terminal punctuation.
+    /// Earlier adapters joined only a lowercase line after one without terminal punctuation.
     pub join_wrapped_lines: bool,
 }
 /// A line followed by another with no blank line between is a wrapped line when it reaches

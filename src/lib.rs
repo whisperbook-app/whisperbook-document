@@ -89,10 +89,11 @@ const BASE_FEATURES: &[&str] = &[
 ];
 /// Languages every operation and every profile entry handles.
 const LANGUAGES: &[&str] = &["en", "fr"];
-/// Adapter version before block language existed. Its version-1 output is byte-identical to
-/// the current one, so requests pinned to it keep working; it never had the detector, so
-/// it cannot carry the block-language feature.
-pub const PRIOR_ADAPTER_VERSION: &str = "1.0.0";
+/// The released adapter version before block language and the 1.2.0 preparation rules
+/// (1.1.0, PDF batches). Requests pinned to it keep working and keep its version-1 output;
+/// it never had the detector, so it cannot carry the block-language feature. 1.0.0 is not
+/// accepted: release 1.1.0 already stopped accepting it.
+pub const PRIOR_ADAPTER_VERSION: &str = "1.1.0";
 const CURRENT_ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Profile entries, current first, prior second.
 const ENTRY_VERSIONS: [&str; 2] = [CURRENT_ADAPTER_VERSION, PRIOR_ADAPTER_VERSION];
