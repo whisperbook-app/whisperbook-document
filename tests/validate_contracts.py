@@ -22,14 +22,15 @@ def check(name, value):
 
 
 binary = str(Path(__file__).resolve().parents[1] / "target/release/whisperbook-document")
-check("capabilities.schema.json", json.loads(subprocess.check_output([binary, "describe"])))
+capabilities = json.loads(subprocess.check_output([binary, "describe"]))
+check("capabilities.schema.json", capabilities)
 refs = []
 with tempfile.TemporaryDirectory() as store:
     def run(operation, payload):
         invocation = {"execution_id": "schema-test", "attempt_id": "1", "request": {
             "operation_id": operation, "operation_version": 1, "payload": payload,
             "input_artifacts": refs.copy(), "required_features": [], "execution_profile": {
-                "profile_id": "default", "adapter_id": "whisperbook-document", "adapter_version": "1.0.0",
+                "profile_id": "default", "adapter_id": "whisperbook-document", "adapter_version": capabilities["adapter_version"],
                 "model_assets": [], "settings": {}}}}
         check("invocation.schema.json", invocation)
         output = subprocess.check_output([binary, "execute", "--store", store], input=json.dumps(invocation).encode())

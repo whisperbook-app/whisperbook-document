@@ -176,7 +176,35 @@ impl Store {
         Ok(r)
     }
     pub fn write_json<T: Serialize>(&self, schema: &str, value: &T) -> Result<ArtifactRef> {
-        self.write(schema, "application/json", &serde_jcs::to_vec(value)?)
+        // JCS buffers sorted object values internally. Reject oversized JSON via
+        // a nonallocating serialization pass before asking JCS to allocate it.
+        let mut counter = JsonBudget {
+            length: 0,
+            attempted: 0,
+        };
+        if let Err(error) = serde_json::to_writer(&mut counter, value) {
+            if counter.attempted > MAX_BYTES {
+                return Err(Error::limit(&format!(
+                    "{} JSON requires at least {} bytes; limit {}",
+                    schema, counter.attempted, MAX_BYTES
+                )));
+            }
+            return Err(error.into());
+        }
+        let mut output = JsonOutput {
+            bytes: Vec::new(),
+            attempted: 0,
+        };
+        if let Err(error) = serde_jcs::to_writer(&mut output, value) {
+            if output.attempted > MAX_BYTES {
+                return Err(Error::limit(&format!(
+                    "{} canonical JSON requires at least {} bytes; limit {}",
+                    schema, output.attempted, MAX_BYTES
+                )));
+            }
+            return Err(error.into());
+        }
+        self.write(schema, "application/json", &output.bytes)
     }
 }
 pub fn validate_ref(r: &ArtifactRef) -> Result<()> {
@@ -238,4 +266,39 @@ fn existing_matches(path: &Path, expected: &[u8]) -> Result<bool> {
         .take(expected.len() as u64 + 1)
         .read_to_end(&mut actual)?;
     Ok(actual == expected)
+}
+
+struct JsonBudget {
+    length: usize,
+    attempted: usize,
+}
+impl Write for JsonBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.attempted = self.length.saturating_add(bytes.len());
+        if self.attempted > MAX_BYTES {
+            return Err(std::io::Error::other("JSON byte budget exceeded"));
+        }
+        self.length = self.attempted;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+struct JsonOutput {
+    bytes: Vec<u8>,
+    attempted: usize,
+}
+impl Write for JsonOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.attempted = self.bytes.len().saturating_add(bytes.len());
+        if self.attempted > MAX_BYTES {
+            return Err(std::io::Error::other("canonical JSON byte budget exceeded"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

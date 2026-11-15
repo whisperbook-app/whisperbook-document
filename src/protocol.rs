@@ -73,6 +73,12 @@ pub struct Event {
     #[serde(rename = "type")]
     pub event_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub done: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<ArtifactRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,

@@ -1,4 +1,5 @@
 //! Independent Whisperbook document processor. Portable requests never carry filesystem paths.
+pub mod control;
 pub mod document;
 pub mod extract;
 pub mod protocol;
@@ -80,7 +81,7 @@ pub fn describe() -> Value {
     let operations=[("document.capture",vec![],"source_snapshot"),("document.extract",vec!["source_snapshot"],"raw_book"),("document.prepare",vec!["raw_book"],"reading_book"),("document.reconcile",vec!["reading_book","corrections"],"reconciliation")].into_iter().map(|(id,inputs,output)|json!({"operation_id":id,"operation_versions":[1],"input_schema_versions":inputs.into_iter().map(|name|json!({"schema_id":format!("whisperbook.{name}"),"versions":[1]})).collect::<Vec<_>>(),"output_schema_versions":if matches!(id,"document.capture"|"document.extract"){vec![json!({"schema_id":"whisperbook.source_bytes","versions":[1]}),json!({"schema_id":format!("whisperbook.{output}"),"versions":[1]})]}else{vec![json!({"schema_id":format!("whisperbook.{output}"),"versions":[1]})]},"features":["document.capture.artifact","document.epub.spine","document.pdf.text","document.html.snapshot","document.source_map"],"languages":["en","fr"],"media_types":["text/plain","text/html","application/xhtml+xml","application/epub+zip","application/pdf"],"profiles":[profile]})).collect::<Vec<_>>();
     json!({"wire_version":"1.0.0","adapter_id":"whisperbook-document","adapter_version":env!("CARGO_PKG_VERSION"),"operations":operations,"diagnostic":false})
 }
-/// Host-local execution controls. Cancellation is checked at operation boundaries.
+/// Host-local controls. PDF output/pages and preparation blocks check cancellation.
 pub struct ExecutionContext {
     pub store_path: std::path::PathBuf,
     pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -99,8 +100,37 @@ pub fn execute(invocation: &Invocation, store_path: impl AsRef<Path>) -> Vec<Eve
     execute_with_context(invocation, &ExecutionContext::new(store_path))
 }
 pub fn execute_with_context(invocation: &Invocation, context: &ExecutionContext) -> Vec<Event> {
-    let mut events = Vec::new();
-    let cancelled = || context.cancelled.load(std::sync::atomic::Ordering::Relaxed);
+    execute_with_callbacks(invocation, context, &|| false, &|_| {})
+}
+/// Progress is delivered while work runs; the returned stream includes the same events.
+pub fn execute_with_callbacks(
+    invocation: &Invocation,
+    context: &ExecutionContext,
+    is_cancelled: &dyn Fn() -> bool,
+    on_progress: &dyn Fn(&Event),
+) -> Vec<Event> {
+    let events = std::cell::RefCell::new(Vec::new());
+    let cancelled =
+        || context.cancelled.load(std::sync::atomic::Ordering::Relaxed) || is_cancelled();
+    let progress = |p: control::Progress| {
+        let event = Event {
+            execution_id: invocation.execution_id.clone(),
+            attempt_id: invocation.attempt_id.clone(),
+            sequence: events.borrow().len() as u64,
+            event_type: "progress".into(),
+            done: Some(p.completed_pages as u64),
+            total: Some(p.total_pages as u64),
+            message: Some(format!(
+                "PDF text extraction: {} / {} pages; {} UTF-8 bytes; batch {} pages / {} bytes",
+                p.completed_pages, p.total_pages, p.extracted_bytes, p.batch_pages, p.batch_bytes
+            )),
+            artifact: None,
+            result: None,
+            error: None,
+        };
+        on_progress(&event);
+        events.borrow_mut().push(event);
+    };
     let result = if cancelled() {
         Err(Error::new("cancelled", "execution cancelled before work"))
     } else if invocation
@@ -114,7 +144,14 @@ pub fn execute_with_context(invocation: &Invocation, context: &ExecutionContext)
     {
         Err(Error::limit("host input limit exceeded"))
     } else {
-        run(invocation, &context.store_path)
+        run(
+            invocation,
+            &context.store_path,
+            &control::Control {
+                cancelled: &cancelled,
+                progress: &progress,
+            },
+        )
     };
     let result = if cancelled() {
         Err(Error::new(
@@ -124,6 +161,7 @@ pub fn execute_with_context(invocation: &Invocation, context: &ExecutionContext)
     } else {
         result
     };
+    let mut events = events.into_inner();
     let mut event = |kind: &str,
                      artifact: Option<ArtifactRef>,
                      result: Option<Value>,
@@ -133,6 +171,9 @@ pub fn execute_with_context(invocation: &Invocation, context: &ExecutionContext)
             attempt_id: invocation.attempt_id.clone(),
             sequence: events.len() as u64,
             event_type: kind.into(),
+            done: None,
+            total: None,
+            message: None,
             artifact,
             result,
             error,
@@ -169,7 +210,11 @@ pub fn execute_with_context(invocation: &Invocation, context: &ExecutionContext)
     }
     events
 }
-fn run(i: &Invocation, path: &Path) -> Result<(Vec<ArtifactRef>, String)> {
+fn run(
+    i: &Invocation,
+    path: &Path,
+    control: &control::Control<'_>,
+) -> Result<(Vec<ArtifactRef>, String)> {
     let r = &i.request;
     if i.execution_id.is_empty() || i.attempt_id.is_empty() {
         return Err(Error::invalid(
@@ -240,11 +285,16 @@ fn run(i: &Invocation, path: &Path) -> Result<(Vec<ArtifactRef>, String)> {
         }
         "document.extract" => {
             let p: Extract = serde_json::from_value(r.payload.clone())?;
-            document::extract_book(&store, &p.source_snapshot)?
+            document::extract_book_with_control(&store, &p.source_snapshot, control)?
         }
         "document.prepare" => {
             let p: Prepare = serde_json::from_value(r.payload.clone())?;
-            vec![document::prepare(&store, &p.raw_book, &p.language)?]
+            vec![document::prepare_with_control(
+                &store,
+                &p.raw_book,
+                &p.language,
+                control,
+            )?]
         }
         "document.reconcile" => {
             let p: Reconcile = serde_json::from_value(r.payload.clone())?;
@@ -317,7 +367,74 @@ pub unsafe extern "C" fn wb_document_call(
     let output=match result{Ok(Ok(s))=>s,Ok(Err(e))=>format!("{}\n",json!({"error":{"code":e.code,"message":e.message,"retryable":false}})),Err(_)=>"{\"error\":{\"code\":\"internal_error\",\"message\":\"processor panic\",\"retryable\":false}}\n".into()};
     std::ffi::CString::new(output).unwrap().into_raw()
 }
-/// Release exactly one pointer returned by `wb_document_call`.
+/// Optional synchronous host callbacks. Event bytes are borrowed without a trailing
+/// newline; only progress is delivered. Returning nonzero from cancellation stops
+/// cooperatively. Callbacks must not unwind and pointers are never retained.
+pub type DocumentEventCallback =
+    unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, usize);
+pub type DocumentCancelCallback = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+/// # Safety
+/// Arguments have the same requirements as `wb_document_call`. User data and
+/// callbacks must remain valid until return; callbacks must not unwind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wb_document_call_with_events(
+    store_path: *const std::ffi::c_char,
+    invocation_json: *const std::ffi::c_char,
+    on_event: Option<DocumentEventCallback>,
+    is_cancelled: Option<DocumentCancelCallback>,
+    user: *mut std::ffi::c_void,
+) -> *mut std::ffi::c_char {
+    let result = std::panic::catch_unwind(|| -> Result<String> {
+        if store_path.is_null() || invocation_json.is_null() {
+            return Err(Error::invalid("null C argument"));
+        }
+        // SAFETY: caller supplies valid NUL-terminated buffers for this call.
+        let path = unsafe { std::ffi::CStr::from_ptr(store_path) }
+            .to_str()
+            .map_err(|_| Error::invalid("path is not UTF-8"))?;
+        // SAFETY: same caller guarantee as store_path.
+        let input = unsafe { std::ffi::CStr::from_ptr(invocation_json) }
+            .to_str()
+            .map_err(|_| Error::invalid("invocation is not UTF-8"))?;
+        if input.len() > store::MAX_BYTES {
+            return Err(Error::limit("invocation exceeds limit"));
+        }
+        let invocation: Invocation = serde_json::from_value(strict_json::parse(input)?)?;
+        let cancelled = || {
+            is_cancelled.is_some_and(|callback| {
+                // SAFETY: callback/user validity and no-unwind are caller requirements.
+                unsafe { callback(user) != 0 }
+            })
+        };
+        let progress = |event: &Event| {
+            if let Some(callback) = on_event
+                && let Ok(bytes) = serde_json::to_vec(event)
+            {
+                // SAFETY: bytes live for this synchronous callback only.
+                unsafe { callback(user, bytes.as_ptr().cast(), bytes.len()) };
+            }
+        };
+        let events = execute_with_callbacks(
+            &invocation,
+            &ExecutionContext::new(path),
+            &cancelled,
+            &progress,
+        );
+        let mut output = String::new();
+        for event in events {
+            output.push_str(&serde_json::to_string(&event)?);
+            output.push('\n');
+        }
+        Ok(output)
+    });
+    let output = match result {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => format!("{}\n",json!({"error":{"code":error.code,"message":error.message,"retryable":false}})),
+        Err(_) => "{\"error\":{\"code\":\"internal_error\",\"message\":\"processor panic\",\"retryable\":false}}\n".into(),
+    };
+    std::ffi::CString::new(output).unwrap().into_raw()
+}
+/// Release exactly one pointer returned by either document C entry point.
 /// # Safety
 /// Pointer must be null or an unreleased library-owned return pointer.
 #[unsafe(no_mangle)]

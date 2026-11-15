@@ -1,5 +1,9 @@
 //! Bounded, offline extraction. EPUB reading order follows the package spine.
-use crate::{Error, Result, store::MAX_BYTES};
+use crate::{
+    Error, Result,
+    control::{Control, Progress},
+    store::MAX_BYTES,
+};
 use quick_xml::{Reader, events::Event};
 use scraper::{Html, Selector};
 use std::{
@@ -17,6 +21,10 @@ pub struct Unit {
     pub roles: Vec<(std::ops::Range<usize>, String)>,
 }
 pub fn extract(bytes: &[u8], media: &str) -> Result<Vec<Unit>> {
+    extract_with_control(bytes, media, &Control::none())
+}
+pub fn extract_with_control(bytes: &[u8], media: &str, control: &Control<'_>) -> Result<Vec<Unit>> {
+    control.check()?;
     if bytes.len() > MAX_BYTES {
         return Err(Error::limit("source exceeds 32 MiB"));
     }
@@ -43,40 +51,178 @@ pub fn extract(bytes: &[u8], media: &str) -> Result<Vec<Unit>> {
             }])
         }
         "application/epub+zip" => epub(bytes),
-        "application/pdf" => {
-            let pages = pdf_extract::extract_text_from_mem_by_pages(bytes).map_err(|_| {
-                Error::new(
-                    "unsupported_document",
-                    "PDF text extraction failed; encrypted/scanned PDFs require another adapter",
-                )
-            })?;
-            if pages.len() > 2000 || pages.iter().map(String::len).sum::<usize>() > MAX_BYTES {
-                return Err(Error::limit("PDF text or page limit exceeded"));
-            }
-            if pages.iter().all(|s| s.trim().is_empty()) {
-                return Err(Error::new(
-                    "unsupported_document",
-                    "PDF has no extractable text; OCR is not implemented",
-                ));
-            }
-            Ok(pages
-                .into_iter()
-                .enumerate()
-                .map(|(i, text)| Unit {
-                    source_id: format!("page-{}", i + 1),
-                    text,
-                    page: Some((i + 1) as u32),
-                    path: None,
-                    roles: Vec::new(),
-                })
-                .collect())
-        }
+        "application/pdf" => pdf(bytes, control),
         _ => Err(Error::new(
             "unsupported_format",
             "supported media: text/plain, text/html, application/xhtml+xml, application/epub+zip, application/pdf",
         )),
     }
 }
+/// Work batches do not change the single global source coordinate stream.
+pub const PDF_BATCH_PAGES: usize = 32;
+pub const PDF_BATCH_BYTES: usize = 1024 * 1024;
+
+fn pdf(bytes: &[u8], control: &Control<'_>) -> Result<Vec<Unit>> {
+    // The dependency has unchecked malformed-PDF paths. Convert unwinding into
+    // an operation failure instead of returning a successfully extracted prefix.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pdf_inner(bytes, control)))
+        .unwrap_or_else(|_| {
+            Err(Error::new(
+                "unsupported_document",
+                "PDF parser rejected malformed page data",
+            ))
+        })
+}
+fn pdf_inner(bytes: &[u8], control: &Control<'_>) -> Result<Vec<Unit>> {
+    control.check()?;
+    let mut doc = pdf_extract::Document::load_mem(bytes)
+        .map_err(|_| Error::new("unsupported_document", "PDF parsing failed"))?;
+    if doc.is_encrypted() {
+        doc.decrypt("")
+            .map_err(|_| Error::new("unsupported_document", "PDF requires a password"))?;
+    }
+    control.check()?;
+    let pages = doc.get_pages();
+    let total_pages = pages.len();
+    let mut units = Vec::new();
+    let mut extracted_bytes = 0usize;
+    let mut batch_pages = 0usize;
+    let mut batch_bytes = 0usize;
+    let mut any_text = false;
+    (control.progress)(Progress {
+        phase: "pdf_extract",
+        completed_pages: 0,
+        total_pages,
+        extracted_bytes: 0,
+        batch_pages: 0,
+        batch_bytes: 0,
+    });
+    for page in pages.keys().copied() {
+        control.check()?;
+        let separator = usize::from(!units.is_empty());
+        let remaining = MAX_BYTES
+            .checked_sub(extracted_bytes + separator)
+            .ok_or_else(|| {
+                Error::limit(&format!(
+                    "PDF source text requires at least {} bytes; limit {}",
+                    extracted_bytes + separator,
+                    MAX_BYTES
+                ))
+            })?;
+        let mut writer = PdfTextWriter {
+            text: Vec::new(),
+            limit: remaining.min(PDF_BATCH_BYTES),
+            cancelled: control.cancelled,
+            failure: None,
+        };
+        let result = {
+            let mut output =
+                pdf_extract::PlainTextOutput::new(&mut writer as &mut dyn std::io::Write);
+            pdf_extract::output_doc_page(&doc, &mut output, page)
+        };
+        if let Some(error) = writer.failure {
+            return Err(error);
+        }
+        result.map_err(|_| {
+            Error::new(
+                "unsupported_document",
+                &format!("PDF extraction failed on page {} of {}", page, total_pages),
+            )
+        })?;
+        let text = String::from_utf8(writer.text)
+            .map_err(|_| Error::invalid("PDF extractor returned invalid UTF-8"))?;
+        if batch_pages > 0
+            && (batch_pages == PDF_BATCH_PAGES || batch_bytes + text.len() > PDF_BATCH_BYTES)
+        {
+            (control.progress)(Progress {
+                phase: "pdf_extract",
+                completed_pages: units.len(),
+                total_pages,
+                extracted_bytes,
+                batch_pages,
+                batch_bytes,
+            });
+            batch_pages = 0;
+            batch_bytes = 0;
+            control.check()?;
+        }
+        any_text |= !text.trim().is_empty();
+        extracted_bytes += separator + text.len();
+        batch_pages += 1;
+        batch_bytes += text.len();
+        units.push(Unit {
+            source_id: format!("page-{}", page),
+            text,
+            page: Some(page),
+            path: None,
+            roles: Vec::new(),
+        });
+        if batch_pages == PDF_BATCH_PAGES || batch_bytes == PDF_BATCH_BYTES {
+            (control.progress)(Progress {
+                phase: "pdf_extract",
+                completed_pages: units.len(),
+                total_pages,
+                extracted_bytes,
+                batch_pages,
+                batch_bytes,
+            });
+            batch_pages = 0;
+            batch_bytes = 0;
+        }
+    }
+    if batch_pages > 0 {
+        (control.progress)(Progress {
+            phase: "pdf_extract",
+            completed_pages: units.len(),
+            total_pages,
+            extracted_bytes,
+            batch_pages,
+            batch_bytes,
+        });
+    }
+    control.check()?;
+    if !any_text {
+        return Err(Error::new(
+            "unsupported_document",
+            "PDF has no extractable text; OCR is not implemented",
+        ));
+    }
+    Ok(units)
+}
+struct PdfTextWriter<'a> {
+    text: Vec<u8>,
+    limit: usize,
+    cancelled: &'a dyn Fn() -> bool,
+    failure: Option<Error>,
+}
+impl std::io::Write for PdfTextWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let attempted = self.text.len().saturating_add(bytes.len());
+        let error = if (self.cancelled)() {
+            Some(Error::new(
+                "cancelled",
+                "PDF extraction cancelled during text output",
+            ))
+        } else if attempted > self.limit {
+            Some(Error::limit(&format!(
+                "PDF page/batch text requires at least {} bytes; remaining page/batch limit {} bytes (document limit {})",
+                attempted, self.limit, MAX_BYTES
+            )))
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.failure = Some(error);
+            return Err(std::io::Error::other("PDF output stopped"));
+        }
+        self.text.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn html_text(input: &str) -> Result<String> {
     html_blocks(input).map(|(text, _)| text)
 }
@@ -448,4 +594,26 @@ fn xml_tags(text: &str) -> Result<Vec<Tag>> {
         }
     }
     Ok(tags)
+}
+
+#[cfg(test)]
+mod pdf_writer_tests {
+    use super::*;
+    use std::io::Write;
+    #[test]
+    fn byte_budget_rejects_before_extending_retained_output() {
+        let mut writer = PdfTextWriter {
+            text: Vec::new(),
+            limit: 5,
+            cancelled: &|| false,
+            failure: None,
+        };
+        writer.write_all("éé".as_bytes()).unwrap();
+        assert!(writer.write_all("é".as_bytes()).is_err());
+        assert_eq!(writer.text, "éé".as_bytes());
+        let error = writer.failure.unwrap();
+        assert_eq!(error.code, "resource_exhausted");
+        assert!(error.message.contains("6 bytes"));
+        assert!(error.message.contains("limit 5"));
+    }
 }

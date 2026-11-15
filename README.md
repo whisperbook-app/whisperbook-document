@@ -1,6 +1,6 @@
 # whisperbook-document
 
-Independent Rust document processor, version 1.0.0 (MIT). No sibling runtime,
+Independent Rust document processor, version 1.1.0 (MIT). No sibling runtime,
 SDK, database or path dependency. This repository owns its DTOs and storage code.
 
 ## Run
@@ -15,12 +15,25 @@ cargo run -- execute --store /tmp/document-store < invocation.json
 Diagnostics go to stderr. Store paths are host-local CLI arguments, never portable
 payload fields. `src/protocol.rs` contains the library DTOs. `execute`,
 `execute_json`, and `execute_with_context` provide the same processor behavior.
-`ExecutionContext` offers a host input limit and cooperative cancellation at
-operation boundaries; an in-progress third-party parser is not preempted.
+`ExecutionContext` offers a host input limit and cooperative cancellation during
+PDF text writes, between PDF pages and at preparation block boundaries. An
+in-progress third-party parse/decompression is not preempted.
 
 The library also builds `staticlib` and `cdylib`. The stable initial C surface is
 in `include/whisperbook_document.h`: `wb_document_call(store_path, invocation_json)`
 returns an allocated UTF-8 JSONL string, released by `wb_document_free`.
+The additive `wb_document_call_with_events` accepts optional synchronous progress
+and cancellation callbacks plus host user data. Progress callbacks receive borrowed
+UTF-8 bytes with explicit length, no newline or NUL guarantee, valid only during
+the callback; only progress is streamed. Callbacks run serially on the calling
+thread, must not throw/unwind, and are never retained. A nonzero cancellation
+callback result requests cooperative cancellation. Returned JSONL includes the
+identical progress events followed by ordinary artifact/terminal events in one
+contiguous execution/attempt sequence. Progress uses normative top-level `done`,
+`total` and `message`; PDF progress starts at zero and counts every page, including
+empty pages. Extraction reaching 100% does not mean preparation or import is ready.
+The original C entry point and free function are unchanged. Execution profiles
+must pin implementation version `1.1.0`; the wire and artifact schemas remain v1.
 
 ## Implemented operations
 
@@ -64,12 +77,25 @@ files are ignored on restart. Symlink object files/directories are rejected.
 
 Limits: 32 MiB input/output artifacts, 128 MiB cumulative artifact-read budget,
 4096 artifact reads, 4096 ZIP entries, 8 MiB per ZIP member, 32 MiB total ZIP
-expanded size, compression-ratio checks, 2000 PDF pages, 100000 text blocks, and
-bounded JSON/XML traversal. ZIP members are read in memory; nothing is extracted
-onto the filesystem.
+expanded size, compression-ratio checks, 100000 text blocks, and bounded JSON/XML
+traversal. PDFs are parsed once and extracted in work batches of at most 32 pages
+and 1 MiB text. A single page exceeding the 1 MiB batch text bound returns a counted
+`resource_exhausted` error. PDF page count has no arbitrary 2000-page cap. Each
+UTF-8 text write checks the remaining byte budget before extending output; page
+errors fail the operation rather than silently returning an extracted prefix.
+Empty pages retain their original page numbers and form-feed positions. JSON
+outputs receive a nonallocating size preflight before canonical serialization;
+canonical raw and reading artifacts retain their individual 32 MiB limits. ZIP
+members are read in memory; nothing is extracted onto the filesystem.
 
-PDF parsing uses a third-party in-process decoder: input, page count and resulting
-text are bounded, but decompression memory and CPU inside that decoder are not
+Extraction retains one bounded global source stream and whole-book raw/reading
+artifacts. Whole-book preparation preserves running-furniture classification,
+cross-page paragraphs/dehyphenation and exact UTF-8 source maps across work-batch
+boundaries. This is internal work batching; reading/audio is available after
+whole-book preparation, and no early-reading or resumable shard contract is claimed.
+
+PDF parsing uses a third-party in-process decoder: input and resulting text are
+bounded, but decompression memory and CPU inside that decoder are not
 hard-isolated. Hosts processing hostile PDFs should run the CLI under OS resource
 limits. Scanned/image-only, encrypted and unsupported PDFs return typed errors;
 OCR and exact visual reading order are not implemented. EPUB path traversal,
@@ -102,8 +128,11 @@ word and punctuation
 fidelity, hidden text, semantic roles, safe archive URI resolution, malformed XML,
 inline soft-hyphen maps, reanchoring uncertainty and split placement, explicit
 transitive access, tamper detection, restart behavior, protocol events and host
-cancellation/resource controls. No narration model, OCR or visual-layout quality
-claim is made.
+cancellation/resource controls. Generated in-memory 2390-page regressions cover
+first/last and 32/33/2000/2001 page locators, reversible cross-batch joins, empty
+pages, malformed middle pages, counted byte/block bounds, and live C callback
+progress/cancellation with contiguous sequence and JSONL replay. No narration
+model, OCR or visual-layout quality claim is made.
 
 Authored binary fixtures live in `tests/fixtures/`; regenerate with
 `python3 tests/fixtures/generate.py`. They contain no downloaded/private book text.

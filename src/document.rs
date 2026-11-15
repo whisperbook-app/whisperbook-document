@@ -1,5 +1,7 @@
 use crate::{
-    Error, Result, extract,
+    Error, Result,
+    control::Control,
+    extract,
     protocol::{ArtifactRef, ByteRange, Coverage},
     store::{Store, digest},
 };
@@ -181,13 +183,21 @@ pub fn capture(
     ])
 }
 pub fn extract_book(store: &Store, source_ref: &ArtifactRef) -> Result<Vec<ArtifactRef>> {
+    extract_book_with_control(store, source_ref, &Control::none())
+}
+pub fn extract_book_with_control(
+    store: &Store,
+    source_ref: &ArtifactRef,
+    control: &Control<'_>,
+) -> Result<Vec<ArtifactRef>> {
+    control.check()?;
     let source: SourceSnapshot = store.json(source_ref, "whisperbook.source_snapshot")?;
     validate_language(&source.language)?;
     if source.content.media_type != source.media_type {
         return Err(Error::invalid("snapshot media differs from content"));
     }
     let bytes = store.read(&source.content)?;
-    let units = extract::extract(&bytes, &source.media_type)?;
+    let units = extract::extract_with_control(&bytes, &source.media_type, control)?;
     if units.iter().all(|u| u.text.trim().is_empty()) {
         return Err(Error::new(
             "unsupported_document",
@@ -197,8 +207,20 @@ pub fn extract_book(store: &Store, source_ref: &ArtifactRef) -> Result<Vec<Artif
     let mut text = String::new();
     let mut source_units = Vec::new();
     let mut roles = Vec::new();
-    for unit in units {
-        if !text.is_empty() {
+    for (unit_index, unit) in units.into_iter().enumerate() {
+        control.check()?;
+        let needed = text
+            .len()
+            .saturating_add(unit.text.len())
+            .saturating_add(usize::from(unit_index > 0));
+        if needed > crate::store::MAX_BYTES {
+            return Err(Error::limit(&format!(
+                "extracted source text requires {} bytes; limit {}",
+                needed,
+                crate::store::MAX_BYTES
+            )));
+        }
+        if unit_index > 0 {
             text.push('\u{000c}');
         }
         let start = text.len();
@@ -223,12 +245,23 @@ pub fn extract_book(store: &Store, source_ref: &ArtifactRef) -> Result<Vec<Artif
     for (index, c) in text.char_indices() {
         if c == '\n' || c == '\u{000c}' {
             if index > start {
+                control.check()?;
+                if blocks.len() == 100000 {
+                    return Err(Error::limit(
+                        "extracted block count requires at least 100001; limit 100000",
+                    ));
+                }
                 blocks.push(raw_block(&text, start, index));
             }
             start = index + c.len_utf8();
         }
     }
     if start < text.len() {
+        if blocks.len() == 100000 {
+            return Err(Error::limit(
+                "extracted block count requires at least 100001; limit 100000",
+            ));
+        }
         blocks.push(raw_block(&text, start, text.len()));
     }
     let mut role_spans = roles.iter().peekable();
@@ -293,6 +326,14 @@ fn raw_block(text: &str, start: usize, end: usize) -> RawBlock {
     }
 }
 pub fn validate_raw(store: &Store, raw: &RawBook) -> Result<String> {
+    validate_raw_with_control(store, raw, &Control::none())
+}
+fn validate_raw_with_control(
+    store: &Store,
+    raw: &RawBook,
+    control: &Control<'_>,
+) -> Result<String> {
+    control.check()?;
     if raw.source_text.schema_id != "whisperbook.source_bytes"
         || raw.source_text.media_type != "text/plain"
     {
@@ -310,6 +351,7 @@ pub fn validate_raw(store: &Store, raw: &RawBook) -> Result<String> {
     let mut ids = HashSet::new();
     let mut end = 0;
     for b in &raw.blocks {
+        control.check()?;
         if !ids.insert(&b.block_id)
             || b.source_range.start < end
             || b.source_range.slice(&text)? != b.text
@@ -323,6 +365,7 @@ pub fn validate_raw(store: &Store, raw: &RawBook) -> Result<String> {
     let mut unit_ids = HashSet::new();
     let mut unit_end = 0;
     for u in &raw.source_units {
+        control.check()?;
         u.range.slice(&text)?;
         if !unit_ids.insert(u.source_id.as_str()) || u.range.start < unit_end {
             return Err(Error::invalid(
@@ -332,6 +375,7 @@ pub fn validate_raw(store: &Store, raw: &RawBook) -> Result<String> {
         unit_end = u.range.end;
     }
     for b in &raw.blocks {
+        control.check()?;
         if let Some(id) = &b.source_id {
             let unit = raw
                 .source_units
@@ -351,9 +395,18 @@ pub fn validate_raw(store: &Store, raw: &RawBook) -> Result<String> {
     Ok(text)
 }
 pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<ArtifactRef> {
+    prepare_with_control(store, raw_ref, language, &Control::none())
+}
+pub fn prepare_with_control(
+    store: &Store,
+    raw_ref: &ArtifactRef,
+    language: &str,
+    control: &Control<'_>,
+) -> Result<ArtifactRef> {
+    control.check()?;
     validate_language(language)?;
     let raw: RawBook = store.json(raw_ref, "whisperbook.raw_book")?;
-    let source = validate_raw(store, &raw)?;
+    let source = validate_raw_with_control(store, &raw, control)?;
     if language != raw.language {
         return Err(Error::invalid("prepare language differs from raw language"));
     }
@@ -362,6 +415,7 @@ pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<A
     let mut counts: HashMap<&str, usize> = HashMap::new();
     if paginated {
         for b in &raw.blocks {
+            control.check()?;
             let (first, last) = page_edges(&source, b);
             // A repeated whole-page paragraph is content, not a running header/footer.
             if first != last {
@@ -372,6 +426,7 @@ pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<A
     let mut blocks: Vec<ReadingBlock> = Vec::new();
     let mut source_map = Vec::new();
     for b in &raw.blocks {
+        control.check()?;
         let trimmed = b.text.trim();
         if trimmed.is_empty() {
             continue;
@@ -561,6 +616,7 @@ pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<A
             });
         }
     }
+    control.check()?;
     remove_soft_hyphens(&mut blocks, &mut source_map);
     let chapters = chapter_structure(&blocks);
     let book = ReadingBook {
@@ -573,6 +629,7 @@ pub fn prepare(store: &Store, raw_ref: &ArtifactRef, language: &str) -> Result<A
         source_map,
         coverage: raw.coverage,
     };
+    control.check()?;
     store.write_json("whisperbook.reading_book", &book)
 }
 /// Remove invisible discretionary hyphens while retaining exact copied-span maps.
