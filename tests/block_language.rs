@@ -1047,3 +1047,219 @@ fn ascii_dash_opens_dialogue_from_adapter_1_1_0_only_and_never_changes_text() {
     assert_eq!(old.reference.sha256, ASCII_DASH_V1_DIGEST_PRIOR);
     assert_ne!(old.reference.sha256, new.reference.sha256);
 }
+
+/// Hard-wrapped Project Gutenberg prose: lines filled to about 72 columns, a blank line
+/// between paragraphs. The wrap falls right after `Mrs.`, `Miss`, `Mr.` and `M.`.
+const WRAPPED_EN: &str = "# CHAPTER I.\n\n\
+The astonishment of the ladies was just what he wished--that of Mrs.\n\
+Bennet perhaps surpassing the rest; though when the first tumult of joy\n\
+was over, she began to declare that it was what she had expected all the\n\
+while.\n\n\
+They had walked a great way before anybody spoke, and the youngest Miss\n\
+Bennet declared that she could go no further without some rest and tea.\n\n\
+\u{201c}What a pity it is that you should say so,\u{201d} cried the lady to Mr.\n\
+Bennet, \u{201c}when I have been at such pains to see all the girls well\n\
+provided for in the neighbourhood.\u{201d}\n\n\
+Nothing more was said of the matter until the letter arrived from Mr.\n\n\
+Bennet looked up from his book and smiled at the whole company.";
+const WRAPPED_FR: &str = "Chapitre I\n\n\
+--Oui, il \u{e9}tait question de cela lors de notre d\u{e9}part de Paris, dit M.\n\
+de Saint-M\u{e9}ran, et j'ai appris depuis que Mlle Mercedes avait quitt\u{e9}\n\
+Marseille.\n\n\
+Il faut que je vous le dise, reprit le vieillard en regardant autour, Mme\n\
+Danglars avait \u{e9}t\u{e9} la premi\u{e8}re \u{e0} le savoir et \u{e0} s'en r\u{e9}jouir, comme elle\n\
+l'avait toujours fait.";
+
+fn blocks_of(book: &Value) -> Vec<(String, String)> {
+    roles_and_texts(book)
+}
+
+/// Every block's text is its source lines joined by one space; the source map lists each
+/// line at the right reading offset; ranges are exact slices of the source.
+fn assert_blocks_are_exact_slices_of(source: &str, book: &Value) {
+    let maps = book["source_map"].as_array().unwrap();
+    for block in book["blocks"].as_array().unwrap() {
+        let id = block["block_id"].as_str().unwrap();
+        let text = block["text"].as_str().unwrap();
+        let ranges = block["source_ranges"].as_array().unwrap();
+        let lines: Vec<&str> = ranges
+            .iter()
+            .map(|r| {
+                &source[r["start"].as_u64().unwrap() as usize..r["end"].as_u64().unwrap() as usize]
+            })
+            .collect();
+        assert_eq!(text, lines.join(" "), "{id}");
+        let segments: Vec<&Value> = maps.iter().filter(|m| m["block_id"] == id).collect();
+        assert_eq!(segments.len(), lines.len(), "{id}");
+        for (segment, line) in segments.iter().zip(&lines) {
+            let reading = &segment["reading_range"];
+            let (start, end) = (
+                reading["start"].as_u64().unwrap() as usize,
+                reading["end"].as_u64().unwrap() as usize,
+            );
+            assert_eq!(&text[start..end], *line, "{id}");
+            let raw = &segment["raw_range"];
+            assert_eq!(
+                raw["end"].as_u64().unwrap() - raw["start"].as_u64().unwrap(),
+                line.len() as u64,
+                "{id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hard_wrapped_paragraph_is_one_block_from_adapter_1_1_0_even_after_a_title() {
+    let mut current = Pipeline::new();
+    let raw = current.raw_book(WRAPPED_EN, "en");
+    for features in [&[][..], &[FEATURE][..]] {
+        let book = current.prepare(&raw, "en", features).value;
+        let blocks = blocks_of(&book);
+        let roles: Vec<&str> = blocks.iter().map(|b| b.0.as_str()).collect();
+        assert_eq!(
+            roles,
+            [
+                "heading",
+                "narration",
+                "narration",
+                "dialogue",
+                "narration",
+                "narration"
+            ]
+        );
+        // One block per source paragraph; a title at the end of a line is not a boundary.
+        assert_eq!(
+            blocks[1].1,
+            "The astonishment of the ladies was just what he wished--that of Mrs. Bennet \
+             perhaps surpassing the rest; though when the first tumult of joy was over, she \
+             began to declare that it was what she had expected all the while."
+        );
+        assert!(blocks[2].1.contains("youngest Miss Bennet declared"));
+        // A dialogue paragraph stays dialogue on its capitalised continuation lines.
+        assert!(
+            blocks[3].1.starts_with("\u{201c}What a pity")
+                && blocks[3].1.contains("to Mr. Bennet, ")
+        );
+        // A real paragraph break (blank line) after `Mr.` still splits.
+        assert!(blocks[4].1.ends_with("from Mr."), "{:?}", blocks[4].1);
+        assert!(blocks[5].1.starts_with("Bennet looked up"));
+        assert_blocks_are_exact_slices_of(WRAPPED_EN, &book);
+    }
+
+    let mut current = Pipeline::new();
+    let raw = current.raw_book(WRAPPED_FR, "fr");
+    let book = current.prepare(&raw, "fr", &[FEATURE]).value;
+    let blocks = blocks_of(&book);
+    let roles: Vec<&str> = blocks.iter().map(|b| b.0.as_str()).collect();
+    assert_eq!(roles, ["heading", "dialogue", "narration"]);
+    assert!(blocks[1].1.contains("dit M. de Saint-M\u{e9}ran, et"));
+    assert!(blocks[2].1.contains("autour, Mme Danglars"));
+    assert_blocks_are_exact_slices_of(WRAPPED_FR, &book);
+}
+
+/// Digests of the 1.0.0 output of the wrapped fixtures, taken before the wrap rule existed.
+const WRAPPED_EN_V1_DIGEST_PRIOR: &str =
+    "613fc23f39aa07e413b5d83a28d9e516f83d80cdcb01671e5141341f95bdd30c";
+const WRAPPED_FR_V1_DIGEST_PRIOR: &str =
+    "ef50c7e59018a97269a4d53d861578d81d3729be32b5df0bcdd99ae3059f7370";
+
+#[test]
+fn hard_wrapped_paragraph_stays_split_under_adapter_1_0_0() {
+    let mut prior = Pipeline::pinned_to(PRIOR_VERSION);
+    let raw = prior.raw_book(WRAPPED_EN, "en");
+    let old = prior.prepare(&raw, "en", &[]);
+    let texts: Vec<String> = blocks_of(&old.value).into_iter().map(|b| b.1).collect();
+    assert!(texts.iter().any(|t| t.ends_with("of Mrs.")), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.ends_with("youngest Miss")),
+        "{texts:?}"
+    );
+    assert_eq!(old.reference.sha256, WRAPPED_EN_V1_DIGEST_PRIOR);
+    let mut current = Pipeline::new();
+    let raw = current.raw_book(WRAPPED_EN, "en");
+    assert_ne!(
+        current.prepare(&raw, "en", &[]).reference.sha256,
+        old.reference.sha256
+    );
+
+    let mut prior = Pipeline::pinned_to(PRIOR_VERSION);
+    let raw = prior.raw_book(WRAPPED_FR, "fr");
+    let old = prior.prepare(&raw, "fr", &[]);
+    assert_eq!(old.reference.sha256, WRAPPED_FR_V1_DIGEST_PRIOR);
+}
+
+/// Line breaks that are not wraps are left alone: verse, lists and lines that do not
+/// reach the width of the rest of the text.
+#[test]
+fn lines_that_are_not_hard_wrapped_are_never_joined() {
+    let wrapped = "The astonishment of the ladies was just what he wished--that of Mrs.\n\
+Bennet perhaps surpassing the rest; though when the first tumult of joy\n\
+was over, she began to declare that it was what she had expected all the\n\
+while.\n\n";
+    let verse = "Roses are red\nViolets are blue\nSugar is sweet\nAnd so are you\n\n";
+    let contents = "I. The Beginning\nII. The Middle\nIII. The End\n\n";
+    let letter = "My dear Sir,\nI write to say that I shall come.\nYours truly,\nJohn Smith\n\n";
+    let text = format!("{}{verse}{contents}{letter}", wrapped.repeat(12));
+    let mut current = Pipeline::new();
+    let raw = current.raw_book(&text, "en");
+    let book = current.prepare(&raw, "en", &[]).value;
+    let texts: Vec<String> = blocks_of(&book).into_iter().map(|b| b.1).collect();
+    for line in verse.lines().chain(contents.lines()).chain(letter.lines()) {
+        if !line.is_empty() {
+            assert!(
+                texts.iter().any(|t| t == line || t.starts_with(line)),
+                "{line}"
+            );
+        }
+    }
+    assert!(texts.contains(&"Roses are red".to_string()));
+    assert!(texts.contains(&"II. The Middle".to_string()));
+    assert!(texts.contains(&"John Smith".to_string()));
+    // The wrapped paragraphs were still joined.
+    assert!(texts.iter().any(|t| t.contains("of Mrs. Bennet perhaps")));
+
+    // A text with one line per paragraph and no blank lines is not hard-wrapped at all:
+    // 1.1.0 reads it exactly as 1.0.0 does.
+    let single = "Il entra.\n\"Bonjour\", dit-il.\nElle ne r\u{e9}pondit pas et regarda la fen\u{ea}tre un long moment.\nPuis il sortit.\nM.\nDupont arriva.\n";
+    let text = single.repeat(4);
+    let raw = current.raw_book(&text, "fr");
+    let new = blocks_of(&current.prepare(&raw, "fr", &[]).value);
+    let mut prior = Pipeline::pinned_to(PRIOR_VERSION);
+    let raw = prior.raw_book(&text, "fr");
+    let old = blocks_of(&prior.prepare(&raw, "fr", &[]).value);
+    assert_eq!(new, old);
+    assert!(old.iter().any(|b| b.1 == "M."));
+}
+
+/// A heading is never swallowed by the paragraph before it, blank line or not.
+#[test]
+fn a_heading_line_directly_after_a_wrapped_paragraph_stays_a_heading() {
+    let paragraph = "The astonishment of the ladies was just what he wished--that of Mrs.\n\
+Bennet perhaps surpassing the rest; though when the first tumult of joy\n\
+was over, she began to declare that it was what she had expected all the\n\
+while, and the whole family said so.\n\n";
+    let filled = "The astonishment of the ladies was just what he wished--that of Mrs.\n\
+Bennet perhaps surpassing the rest; though when the first tumult of joy\n";
+    let text = format!(
+        "{}{filled}Chapter II\n\nA new day began.",
+        paragraph.repeat(4)
+    );
+    let mut current = Pipeline::new();
+    let raw = current.raw_book(&text, "en");
+    let book = current.prepare(&raw, "en", &[]).value;
+    let blocks = blocks_of(&book);
+    let roles: Vec<&str> = blocks.iter().map(|b| b.0.as_str()).collect();
+    assert_eq!(
+        roles,
+        [
+            "narration",
+            "narration",
+            "narration",
+            "narration",
+            "narration",
+            "heading",
+            "narration"
+        ],
+        "{blocks:?}"
+    );
+}
