@@ -969,3 +969,81 @@ fn artifact_version_the_reader_does_not_advertise_is_unsupported_before_bytes_ar
         }
     }
 }
+
+/// Project Gutenberg French dialogue: the dash is two ASCII hyphens. Rules (`---`, `----`)
+/// and a single hyphen are not dialogue.
+const ASCII_DASH_TEXT: &str = "Chapitre I\n\n--Bonjour, dit Dantès.\n\n\u{2013}Salut, répondit-il.\n\n---\n\n----\n\n-Un tiret simple.\n\nLe soir tombait sur Marseille.\n\n-- Eh bien, reprit-il.";
+/// Digest of the version-1 reading_book of `ASCII_DASH_TEXT` under adapter 1.0.0, taken
+/// before the ASCII-dash rule existed. It must never change.
+const ASCII_DASH_V1_DIGEST_PRIOR: &str =
+    "035d8f6c0db7f67c3ffe87e7b030867cf96131f588c4c61694b7a120c6ffea7c";
+
+fn roles_and_texts(book: &Value) -> Vec<(String, String)> {
+    book["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            (
+                b["role"].as_str().unwrap().to_string(),
+                b["text"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn ascii_dash_opens_dialogue_from_adapter_1_1_0_only_and_never_changes_text() {
+    let expected_texts: Vec<&str> = ASCII_DASH_TEXT.split("\n\n").collect();
+    let mut prior = Pipeline::pinned_to(PRIOR_VERSION);
+    let raw = prior.raw_book(ASCII_DASH_TEXT, "fr");
+    let old = prior.prepare(&raw, "fr", &[]);
+    let mut current = Pipeline::new();
+    let raw = current.raw_book(ASCII_DASH_TEXT, "fr");
+    let new = current.prepare(&raw, "fr", &[]);
+    let new_tagged = current.prepare(&raw, "fr", &[FEATURE]);
+
+    let old_blocks = roles_and_texts(&old.value);
+    let new_blocks = roles_and_texts(&new.value);
+    // The text is identical under both versions and equals the source paragraphs.
+    let texts =
+        |blocks: &[(String, String)]| blocks.iter().map(|b| b.1.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&old_blocks), expected_texts);
+    assert_eq!(texts(&new_blocks), expected_texts);
+    assert_eq!(texts(&roles_and_texts(&new_tagged.value)), expected_texts);
+    // 1.0.0: today's roles, only the heading is special.
+    let old_roles: Vec<&str> = old_blocks.iter().map(|b| b.0.as_str()).collect();
+    assert_eq!(
+        old_roles,
+        [
+            "heading",
+            "narration",
+            "narration",
+            "narration",
+            "narration",
+            "narration",
+            "narration",
+            "narration"
+        ]
+    );
+    // 1.1.0: `--` and the en dash open dialogue; `---`, `----`, `-x` do not.
+    let new_roles: Vec<&str> = new_blocks.iter().map(|b| b.0.as_str()).collect();
+    assert_eq!(
+        new_roles,
+        [
+            "heading",
+            "dialogue",
+            "dialogue",
+            "narration",
+            "narration",
+            "narration",
+            "narration",
+            "dialogue"
+        ]
+    );
+    // The roles of the tagged book are the same as the untagged one's.
+    assert_eq!(roles_and_texts(&new_tagged.value), new_blocks);
+    // 1.0.0 bytes are pinned, so the rule cannot leak into the prior version.
+    assert_eq!(old.reference.sha256, ASCII_DASH_V1_DIGEST_PRIOR);
+    assert_ne!(old.reference.sha256, new.reference.sha256);
+}
