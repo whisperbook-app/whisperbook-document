@@ -27,6 +27,14 @@ impl Pipeline {
         }
     }
     fn step(&mut self, operation: &str, payload: Value) -> ArtifactRef {
+        self.step_requiring(operation, payload, &[])
+    }
+    fn step_requiring(
+        &mut self,
+        operation: &str,
+        payload: Value,
+        features: &[&str],
+    ) -> ArtifactRef {
         let invocation = Invocation {
             execution_id: "e".into(),
             attempt_id: "a".into(),
@@ -35,7 +43,7 @@ impl Pipeline {
                 operation_version: 1,
                 payload,
                 input_artifacts: self.refs.clone(),
-                required_features: vec![],
+                required_features: features.iter().map(|f| f.to_string()).collect(),
                 execution_profile: Profile {
                     profile_id: "default".into(),
                     adapter_id: "whisperbook-document".into(),
@@ -51,20 +59,35 @@ impl Pipeline {
         self.refs.extend(refs.iter().cloned());
         refs.last().unwrap().clone()
     }
-    /// Capture, extract and prepare; the chapters as (title, [(role, text)]).
-    fn chapters(&mut self, text: &str, media_type: &str, language: &str) -> Vec<Chapter> {
+    /// Capture, extract and prepare; the bytes of the reading book.
+    fn reading_bytes(
+        &mut self,
+        text: &str,
+        media_type: &str,
+        language: &str,
+        features: &[&str],
+    ) -> Vec<u8> {
         let snapshot = self.step(
             "document.capture",
             json!({"content_utf8": text, "media_type": media_type,
                    "source_name": "title-line", "language": language}),
         );
         let raw = self.step("document.extract", json!({"source_snapshot": snapshot}));
-        let reading = self.step(
+        let reading = self.step_requiring(
             "document.prepare",
             json!({"raw_book": raw, "language": language}),
+            features,
         );
-        let bytes = std::fs::read(self.dir.path().join("objects").join(&reading.sha256)).unwrap();
-        let book: Value = serde_json::from_slice(&bytes).unwrap();
+        std::fs::read(self.dir.path().join("objects").join(&reading.sha256)).unwrap()
+    }
+    /// The reading book of an English plain-text source.
+    fn book(&mut self, text: &str) -> Value {
+        serde_json::from_slice(&self.reading_bytes(text, "text/plain", "en", &[])).unwrap()
+    }
+    /// Capture, extract and prepare; the chapters as (title, [(role, text)]).
+    fn chapters(&mut self, text: &str, media_type: &str, language: &str) -> Vec<Chapter> {
+        let book: Value =
+            serde_json::from_slice(&self.reading_bytes(text, media_type, language, &[])).unwrap();
         let block = |id: &Value| {
             let b = book["blocks"]
                 .as_array()
@@ -244,4 +267,55 @@ fn two_joined_lines_above_the_first_heading_are_content() {
         .text("The Lamp Keeper\nby a harbour clerk\n\nChapter 1\n\nThe fog came in.");
     assert_eq!(titles(&chapters), ["Document", "Chapter 1"]);
     assert_eq!(chapters[0].blocks.len(), 1, "{chapters:?}");
+}
+
+// The title on the wire: `reading_book.title` (contract 1.2.0 proposal, `conformance/book-title.json`).
+
+#[test]
+fn the_title_line_is_the_title_of_the_reading_book() {
+    let book = Pipeline::current().book(LAMP_KEEPER);
+    assert_eq!(book["title"], "The Lamp Keeper");
+}
+
+#[test]
+fn a_version_2_reading_book_carries_the_title_too() {
+    let bytes = Pipeline::current().reading_bytes(
+        "Le Gardien du phare\n\nChapitre 1\n\nLe brouillard vint avant le souper.",
+        "text/plain",
+        "fr",
+        &["reading.block_language.v1"],
+    );
+    let book: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(book["schema_version"], 2);
+    assert_eq!(book["title"], "Le Gardien du phare");
+}
+
+#[test]
+fn a_book_without_a_title_line_has_no_title_member() {
+    for text in [
+        "Chapter 1\n\nThe fog came in.",
+        "It began in the fog.\n\nChapter 1\n\nThe fog came in.",
+        "The Lamp Keeper\n\nThe fog came in before supper.",
+    ] {
+        let book = Pipeline::current().book(text);
+        assert!(book.get("title").is_none(), "{text}: {}", book["title"]);
+    }
+}
+
+#[test]
+fn a_request_pinned_to_the_earlier_adapter_gets_no_title_member() {
+    let book = Pipeline::pinned_to(RELEASED_BEFORE_THE_RULE).book(LAMP_KEEPER);
+    assert!(book.get("title").is_none());
+}
+
+#[test]
+fn the_module_reads_back_a_reading_book_that_has_a_title() {
+    let bytes = Pipeline::current().reading_bytes(LAMP_KEEPER, "text/plain", "en", &[]);
+    let book: whisperbook_document::document::ReadingBook = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(book.chapters.len(), 2);
+    assert!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .contains(r#""title":"The Lamp Keeper""#)
+    );
 }

@@ -80,13 +80,15 @@ those releases; `1.0.0` is not accepted. The v1 wire and artifact schemas are un
   One rule applies from adapter 1.3.0, to plain text only: a title standing on a line of
   its own above the first heading is front matter. It becomes a `furniture` block (as an
   EPUB title page does), keeps its text and its place, and joins the first chapter instead
-  of forming a chapter named "Document". The line must be the first block that is not
+  of forming a chapter named "Document". Its text is also the reading book's optional
+  top-level `title` (contract `reading_book.title`, both artifact versions); a book
+  without such a line has no `title` member. The line must be the first block that is not
   furniture, one unbroken line of narration of at most 100 characters, not closed by
   `. ! ? : ; ,` or an ellipsis, and directly followed by a heading; anything else stays
   content. Requests pinned to 1.2.0 or 1.1.0 keep the earlier chapters byte for byte.
   Known limits: a title of several lines (title, then author) still forms a "Document"
-  chapter; the reading book has no field for the book's title, so a host cannot yet show
-  it; a chapter's name on the line below "Chapter 1" is narration, not part of the title.
+  chapter and gives no title; only this plain-text line gives a title, the titles in EPUB
+  and PDF metadata are not read yet; a chapter's name on the line below "Chapter 1" is narration, not part of the title.
 - `document.reconcile`: validates source anchors and context, maps stable source
   ranges through split/merged reading blocks, and returns multiple placement
   segments when needed. With explicitly granted `previous_reading_book`, changed

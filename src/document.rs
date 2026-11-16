@@ -94,6 +94,10 @@ pub struct ReadingBook {
     pub schema_version: u32,
     pub raw_book: ArtifactRef,
     pub language: String,
+    /// The book's title as the source gives it; absent when the source gives none
+    /// (contract: `reading_book.title`). Adapter 1.3.0 and later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub chapters: Vec<Chapter>,
     pub blocks: Vec<ReadingBlock>,
     pub source_map: Vec<MapSegment>,
@@ -430,7 +434,8 @@ pub struct PrepareOptions {
     /// Adapter 1.3.0 and later, plain text only: a title standing on a line of its own above
     /// the first heading is front matter (furniture, as an EPUB title page is), so it joins
     /// the first chapter instead of forming a chapter named "Document". Its text and place
-    /// are untouched; only the role differs. See `title_line`.
+    /// are untouched; only the role differs, and its text is the reading book's `title`.
+    /// See `title_line`.
     pub title_line: bool,
 }
 /// A title line is at most this many characters.
@@ -777,11 +782,13 @@ pub fn prepare_with_control(
     }
     control.check()?;
     remove_soft_hyphens(&mut blocks, &mut source_map);
+    let mut title = None;
     if title_line_rule
         && plain_text
         && let Some(index) = title_line(&blocks)
     {
         blocks[index].role = "furniture".into();
+        title = Some(blocks[index].text.clone());
     }
     if block_language {
         tag_languages(&mut blocks, language);
@@ -793,6 +800,7 @@ pub fn prepare_with_control(
         schema_version: version,
         raw_book: raw_ref.clone(),
         language: language.into(),
+        title,
         chapters,
         blocks,
         source_map,
