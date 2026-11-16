@@ -427,6 +427,31 @@ pub struct PrepareOptions {
     /// block and takes its role, whatever the punctuation before it or the case after it.
     /// Earlier adapters joined only a lowercase line after one without terminal punctuation.
     pub join_wrapped_lines: bool,
+    /// Adapter 1.3.0 and later, plain text only: a title standing on a line of its own above
+    /// the first heading is front matter (furniture, as an EPUB title page is), so it joins
+    /// the first chapter instead of forming a chapter named "Document". Its text and place
+    /// are untouched; only the role differs. See `title_line`.
+    pub title_line: bool,
+}
+/// A title line is at most this many characters.
+const TITLE_LINE_MAX_CHARS: usize = 100;
+/// The index of the book's title line, when it has one: the first block that is not
+/// furniture, if it is one unbroken line of narration, no longer than a title, not closed
+/// like a sentence, and the block after it is a heading. Anything less certain stays content:
+/// a line wrongly taken for a title would silently leave the narration.
+fn title_line(blocks: &[ReadingBlock]) -> Option<usize> {
+    let mut content = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.role != "furniture");
+    let (index, first) = content.next()?;
+    let (_, next) = content.next()?;
+    (first.role == "narration"
+        && next.role == "heading"
+        && first.source_ranges.len() == 1
+        && first.text.chars().count() <= TITLE_LINE_MAX_CHARS
+        && !first.text.ends_with(['.', '!', '?', ':', ';', ',', '…']))
+    .then_some(index)
 }
 /// A line followed by another with no blank line between is a wrapped line when it reaches
 /// this share of the wrap width.
@@ -497,6 +522,7 @@ pub fn prepare_with_control(
         block_language,
         ascii_dash_dialogue,
         join_wrapped_lines,
+        title_line: title_line_rule,
     } = options;
     validate_language(language)?;
     let raw: RawBook = store.json(raw_ref, "whisperbook.raw_book")?;
@@ -506,16 +532,16 @@ pub fn prepare_with_control(
     }
     let paginated =
         source.contains('\u{000c}') || raw.source_units.iter().any(|u| u.page.is_some());
-    // Only plain text carries its paragraphs as blank lines; HTML, EPUB and PDF text does not.
-    let wrapped_threshold = if join_wrapped_lines && !paginated {
+    // Only plain text carries its paragraphs as blank lines and its title as a bare line;
+    // HTML, EPUB and PDF text does not.
+    let plain_text = (join_wrapped_lines || title_line_rule) && !paginated && {
         let snapshot: SourceSnapshot =
             store.json(&raw.source_snapshot, "whisperbook.source_snapshot")?;
-        (snapshot.media_type == "text/plain")
-            .then(|| wrapped_line_threshold(&source))
-            .flatten()
-    } else {
-        None
+        snapshot.media_type == "text/plain"
     };
+    let wrapped_threshold = (join_wrapped_lines && plain_text)
+        .then(|| wrapped_line_threshold(&source))
+        .flatten();
     let mut counts: HashMap<&str, usize> = HashMap::new();
     if paginated {
         for b in &raw.blocks {
@@ -751,6 +777,12 @@ pub fn prepare_with_control(
     }
     control.check()?;
     remove_soft_hyphens(&mut blocks, &mut source_map);
+    if title_line_rule
+        && plain_text
+        && let Some(index) = title_line(&blocks)
+    {
+        blocks[index].role = "furniture".into();
+    }
     if block_language {
         tag_languages(&mut blocks, language);
     }

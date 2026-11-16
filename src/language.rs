@@ -286,7 +286,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     /// Crate version that the fingerprint below belongs to.
-    const FINGERPRINT_VERSION: &str = "1.2.0";
+    const FINGERPRINT_VERSION: &str = "1.3.0";
     const FINGERPRINT: &str = "8eead0dfbc6e4f306f95122e2cd4d29df341350b6eac67b7fb692ec6f63c48b6";
 
     /// Everything the detector decides with, except its control flow (that is covered by

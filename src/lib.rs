@@ -94,9 +94,18 @@ const LANGUAGES: &[&str] = &["en", "fr"];
 /// it never had the detector, so it cannot carry the block-language feature. 1.0.0 is not
 /// accepted: release 1.1.0 already stopped accepting it.
 pub const PRIOR_ADAPTER_VERSION: &str = "1.1.0";
+/// The release before the title-line rule (1.2.0: block language, wrapped lines, ASCII
+/// dialogue dashes). Requests pinned to it keep working and keep its output byte for byte.
+pub const BLOCK_LANGUAGE_ADAPTER_VERSION: &str = "1.2.0";
 const CURRENT_ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Profile entries, current first, prior second.
-const ENTRY_VERSIONS: [&str; 2] = [CURRENT_ADAPTER_VERSION, PRIOR_ADAPTER_VERSION];
+/// Profile entries: the current release first, then the earlier ones, newest first.
+const ENTRY_VERSIONS: [&str; 3] = [
+    CURRENT_ADAPTER_VERSION,
+    BLOCK_LANGUAGE_ADAPTER_VERSION,
+    PRIOR_ADAPTER_VERSION,
+];
+/// Releases that never had the title-line rule of 1.3.0.
+const BEFORE_TITLE_LINE: [&str; 2] = [BLOCK_LANGUAGE_ADAPTER_VERSION, PRIOR_ADAPTER_VERSION];
 /// The one source of truth for features: what a profile entry honours. `describe` advertises
 /// it and `run` enforces it. The operation-level list is the current entry's list.
 fn entry_features(operation_id: &str, adapter_version: &str) -> Vec<&'static str> {
@@ -167,7 +176,7 @@ pub fn describe() -> Value {
             "features": entry_features(id, CURRENT_ADAPTER_VERSION),
             "languages": LANGUAGES,
             "media_types": ["text/plain", "text/html", "application/xhtml+xml", "application/epub+zip", "application/pdf"],
-            // Current profile first, prior second; each lists only what it honours.
+            // Current profile first, earlier ones after it; each lists only what it honours.
             "profiles": ENTRY_VERSIONS.map(|v| profile_for(id, v)),
         })
     })
@@ -399,6 +408,8 @@ fn run(
                 block_language,
                 ascii_dash_dialogue: r.execution_profile.adapter_version != PRIOR_ADAPTER_VERSION,
                 join_wrapped_lines: r.execution_profile.adapter_version != PRIOR_ADAPTER_VERSION,
+                title_line: !BEFORE_TITLE_LINE
+                    .contains(&r.execution_profile.adapter_version.as_str()),
             };
             vec![document::prepare_with_control(
                 &store,

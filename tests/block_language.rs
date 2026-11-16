@@ -22,7 +22,7 @@ const V1_CORPUS_DIGEST_EN: &str =
 /// change the detector (or anything else that changes version-2 bytes) the digests
 /// change; results of the old detector must not be reused, so the crate version has to
 /// change with them. Update all three together.
-const PINNED_VERSION: &str = "1.2.0";
+const PINNED_VERSION: &str = "1.3.0";
 const V2_CORPUS_DIGEST_FR: &str =
     "fcb68c2910f192960be8fd58464d82ab280c8ad06ffc984e20d9b3e805494e9f";
 const V2_CORPUS_DIGEST_EN: &str =
@@ -873,13 +873,17 @@ fn describe_and_run_agree_on_features_for_every_operation_and_entry() {
         let id = operation["operation_id"].as_str().unwrap();
         let operation_features = strings(&operation["features"]);
         let entries = operation["profiles"].as_array().unwrap();
-        assert_eq!(entries.len(), 2, "{id}");
+        assert_eq!(entries.len(), 3, "{id}");
         assert_eq!(
             entries[0]["adapter_version"],
             env!("CARGO_PKG_VERSION"),
             "{id}: current entry first"
         );
-        assert_eq!(entries[1]["adapter_version"], PRIOR_VERSION, "{id}");
+        assert_eq!(
+            entries[1]["adapter_version"], "1.2.0",
+            "{id}: then the earlier releases, newest first"
+        );
+        assert_eq!(entries[2]["adapter_version"], PRIOR_VERSION, "{id}");
         assert_eq!(
             strings(&entries[0]["features"]),
             operation_features,
