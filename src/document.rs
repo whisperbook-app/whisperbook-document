@@ -437,6 +437,25 @@ pub struct PrepareOptions {
     /// are untouched; only the role differs, and its text is the reading book's `title`.
     /// See `title_line`.
     pub title_line: bool,
+    /// Adapter 1.4.0 and later, paginated sources: a chapter heading that opens a page is
+    /// not taken for a running header merely because its text comes back. An omnibus
+    /// restarts its numbering in each book, so "Chapter 1" opens a page once per book; a
+    /// running header comes back on nearby pages. Such a heading is a running header only
+    /// when two of its page-edge occurrences are at most `RUNNING_HEADER_PAGES` pages apart.
+    /// Earlier adapters made every repeated page-edge line furniture.
+    pub repeated_chapter_headings: bool,
+}
+/// A repeated page-edge line comes back within this many pages when it is a running header.
+const RUNNING_HEADER_PAGES: usize = 2;
+/// The opening of a block that makes it a heading.
+fn heading_form(trimmed: &str) -> bool {
+    trimmed.starts_with("# ") || trimmed.starts_with("Chapter ") || trimmed.starts_with("Chapitre ")
+}
+/// True when two of these pages (in reading order) are at most `RUNNING_HEADER_PAGES` apart.
+fn on_nearby_pages(pages: &[usize]) -> bool {
+    pages
+        .windows(2)
+        .any(|pair| pair[1] - pair[0] <= RUNNING_HEADER_PAGES)
 }
 /// A title line is at most this many characters.
 const TITLE_LINE_MAX_CHARS: usize = 100;
@@ -528,6 +547,7 @@ pub fn prepare_with_control(
         ascii_dash_dialogue,
         join_wrapped_lines,
         title_line: title_line_rule,
+        repeated_chapter_headings,
     } = options;
     validate_language(language)?;
     let raw: RawBook = store.json(raw_ref, "whisperbook.raw_book")?;
@@ -548,13 +568,20 @@ pub fn prepare_with_control(
         .then(|| wrapped_line_threshold(&source))
         .flatten();
     let mut counts: HashMap<&str, usize> = HashMap::new();
+    // The pages on which each heading-form line stands at a page edge, in reading order.
+    let mut heading_pages: HashMap<&str, Vec<usize>> = HashMap::new();
     if paginated {
+        let page_breaks: Vec<usize> = source.match_indices('\u{000c}').map(|(i, _)| i).collect();
         for b in &raw.blocks {
             control.check()?;
             let (first, last) = page_edges(&source, b);
             // A repeated whole-page paragraph is content, not a running header/footer.
             if first != last {
                 *counts.entry(b.text.trim()).or_default() += 1;
+                if repeated_chapter_headings && heading_form(b.text.trim()) {
+                    let page = page_breaks.partition_point(|at| *at < b.source_range.start);
+                    heading_pages.entry(b.text.trim()).or_default().push(page);
+                }
             }
         }
     }
@@ -577,12 +604,17 @@ pub fn prepare_with_control(
             (false, false)
         };
         let page_edge = first || last;
+        let running_header = !repeated_chapter_headings
+            || heading_pages
+                .get(trimmed)
+                .is_none_or(|pages| on_nearby_pages(pages));
         let furniture =
             (page_edge && trimmed.chars().all(|c| c.is_ascii_digit()) && trimmed.len() < 8)
                 || (page_edge
                     && first != last
                     && trimmed.len() < 100
-                    && counts.get(trimmed).copied().unwrap_or(0) > 1);
+                    && counts.get(trimmed).copied().unwrap_or(0) > 1
+                    && running_header);
         let mut role = if let Some(role) = b.role.as_deref() {
             if !matches!(
                 role,
@@ -597,10 +629,7 @@ pub fn prepare_with_control(
             || (ascii_dash_dialogue && opens_with_dash_dialogue(trimmed))
         {
             "dialogue"
-        } else if trimmed.starts_with("# ")
-            || trimmed.starts_with("Chapter ")
-            || trimmed.starts_with("Chapitre ")
-        {
+        } else if heading_form(trimmed) {
             "heading"
         } else {
             "narration"
