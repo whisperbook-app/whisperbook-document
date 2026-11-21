@@ -100,10 +100,15 @@ pub const BLOCK_LANGUAGE_ADAPTER_VERSION: &str = "1.2.0";
 /// The release before the repeated-chapter-heading rule (1.3.0: the plain-text title
 /// line). Requests pinned to it keep working and keep its output byte for byte.
 pub const TITLE_LINE_ADAPTER_VERSION: &str = "1.3.0";
+/// The release before the nearby-running-line rule (1.4.0: a chapter heading that comes
+/// back far apart is a heading). Requests pinned to it keep working and keep its output
+/// byte for byte.
+pub const REPEATED_HEADINGS_ADAPTER_VERSION: &str = "1.4.0";
 const CURRENT_ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Profile entries: the current release first, then the earlier ones, newest first.
-const ENTRY_VERSIONS: [&str; 4] = [
+const ENTRY_VERSIONS: [&str; 5] = [
     CURRENT_ADAPTER_VERSION,
+    REPEATED_HEADINGS_ADAPTER_VERSION,
     TITLE_LINE_ADAPTER_VERSION,
     BLOCK_LANGUAGE_ADAPTER_VERSION,
     PRIOR_ADAPTER_VERSION,
@@ -112,6 +117,13 @@ const ENTRY_VERSIONS: [&str; 4] = [
 const BEFORE_TITLE_LINE: [&str; 2] = [BLOCK_LANGUAGE_ADAPTER_VERSION, PRIOR_ADAPTER_VERSION];
 /// Releases that never had the repeated-chapter-heading rule of 1.4.0.
 const BEFORE_REPEATED_HEADINGS: [&str; 3] = [
+    TITLE_LINE_ADAPTER_VERSION,
+    BLOCK_LANGUAGE_ADAPTER_VERSION,
+    PRIOR_ADAPTER_VERSION,
+];
+/// Releases that never had the nearby-running-line rule of 1.5.0.
+const BEFORE_NEARBY_RUNNING_LINES: [&str; 4] = [
+    REPEATED_HEADINGS_ADAPTER_VERSION,
     TITLE_LINE_ADAPTER_VERSION,
     BLOCK_LANGUAGE_ADAPTER_VERSION,
     PRIOR_ADAPTER_VERSION,
@@ -421,6 +433,8 @@ fn run(
                 title_line: !BEFORE_TITLE_LINE
                     .contains(&r.execution_profile.adapter_version.as_str()),
                 repeated_chapter_headings: !BEFORE_REPEATED_HEADINGS
+                    .contains(&r.execution_profile.adapter_version.as_str()),
+                nearby_running_lines: !BEFORE_NEARBY_RUNNING_LINES
                     .contains(&r.execution_profile.adapter_version.as_str()),
             };
             vec![document::prepare_with_control(

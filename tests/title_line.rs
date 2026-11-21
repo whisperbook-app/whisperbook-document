@@ -254,7 +254,13 @@ fn every_released_adapter_version_is_still_accepted_newest_first() {
             .collect();
         assert_eq!(
             versions,
-            [env!("CARGO_PKG_VERSION"), "1.3.0", "1.2.0", "1.1.0"],
+            [
+                env!("CARGO_PKG_VERSION"),
+                "1.4.0",
+                "1.3.0",
+                "1.2.0",
+                "1.1.0"
+            ],
             "{}",
             operation["operation_id"]
         );

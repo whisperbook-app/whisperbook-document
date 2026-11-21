@@ -1,6 +1,6 @@
 # whisperbook-document
 
-Independent Rust document processor, version 1.4.0 (MIT). No sibling runtime,
+Independent Rust document processor, version 1.5.0 (MIT). No sibling runtime,
 SDK, database or path dependency. This repository owns its DTOs and storage code.
 
 ## Run
@@ -33,7 +33,7 @@ contiguous execution/attempt sequence. Progress uses normative top-level `done`,
 `total` and `message`; PDF progress starts at zero and counts every page, including
 empty pages. Extraction reaching 100% does not mean preparation or import is ready.
 The original C entry point and free function are unchanged. Execution profiles
-pin implementation version `1.4.0`, or `1.3.0`, `1.2.0` or `1.1.0` for the unchanged
+pin implementation version `1.5.0`, or `1.4.0`, `1.3.0`, `1.2.0` or `1.1.0` for the unchanged
 output of those releases; `1.0.0` is not accepted. The v1 wire and artifact schemas are unchanged.
 
 ## Implemented operations
@@ -96,10 +96,21 @@ output of those releases; `1.0.0` is not accepted. The v1 wire and artifact sche
   "Chapter 1" opens a page once per book; until 1.4.0 every such heading was furniture.
   On a ten-book omnibus PDF of 2,390 pages, 1.3.0 found 36 chapters, the first holding
   79% of the text; 1.4.0 finds 201, the largest holding 3.5%. Requests pinned to 1.3.0
-  or earlier keep their output byte for byte. Known limits: any other line that comes
-  back at page edges is still furniture however far apart (on that omnibus, 674
-  short lines of dialogue and narration); a heading joined on one line
+  or earlier keep their output byte for byte. Known limit: a heading joined on one line
   with the book's title ("<title> Chapter 14") stays narration.
+  One rule applies from adapter 1.5.0, to paginated sources: the nearby-pages test of
+  1.4.0 applies to every line, not only to headings, and the pages must share the edge. A
+  line that comes back at page edges is a running header or footer, and so `furniture`,
+  only when it stands at the top of two pages, or at the bottom of two pages, at most two
+  pages apart. One-word replies and short lines of narration come back at page edges too,
+  on pages far apart; until 1.5.0 they were furniture and left out of the reading. On the
+  same omnibus, 1.4.0 made 674 such lines furniture (one-word replies, short narration,
+  the edge lines of a passage the PDF prints twice); 1.5.0 reads all 674, and 430 of them
+  rejoin their paragraph across the page break. Its 9 bare page numbers stay furniture and
+  it keeps its 201 chapters. Requests pinned to 1.4.0 or earlier keep their output byte for
+  byte. Known limits: a short line that lands at the same edge of two pages at most two
+  pages apart is still taken for a running header; a page number or footer that is not
+  the page's first or last line (a footer above the page number) is not furniture, as before.
 - `document.reconcile`: validates source anchors and context, maps stable source
   ranges through split/merged reading blocks, and returns multiple placement
   segments when needed. With explicitly granted `previous_reading_book`, changed
@@ -154,8 +165,8 @@ front matter/TOC/page markers, table rows, navigation and running furniture are
 retained as reversible `furniture`; explicit footnotes are `note`. Tables have no
 reconstructed cell-layout semantics, and chapters are flat (h1–h6 in reading order),
 not an inferred hierarchy. Generic visual front matter and PDF table/note roles
-are not inferred; the exceptions are the plain-text title line of adapter 1.3.0 and the
-repeated chapter heading of adapter 1.4.0. HTML extraction is a heuristic snapshot extractor. Role and
+are not inferred; the exceptions are the plain-text title line of adapter 1.3.0, the
+repeated chapter heading of adapter 1.4.0 and the nearby running line of adapter 1.5.0. HTML extraction is a heuristic snapshot extractor. Role and
 hard-hyphen heuristics are deliberately
 limited; they are not linguistic or layout proof.
 

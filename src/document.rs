@@ -444,6 +444,13 @@ pub struct PrepareOptions {
     /// when two of its page-edge occurrences are at most `RUNNING_HEADER_PAGES` pages apart.
     /// Earlier adapters made every repeated page-edge line furniture.
     pub repeated_chapter_headings: bool,
+    /// Adapter 1.5.0 and later, paginated sources: the nearby-pages test of 1.4.0 applies to
+    /// every repeated page-edge line, not only to chapter headings, and the pages must share
+    /// the edge. A line is a running header or footer only when it stands at the top of two
+    /// pages, or at the bottom of two pages, at most `RUNNING_HEADER_PAGES` pages apart.
+    /// One-word replies and short lines of narration come back at page edges too, on pages
+    /// far apart; earlier adapters left them out of the reading as furniture.
+    pub nearby_running_lines: bool,
 }
 /// A repeated page-edge line comes back within this many pages when it is a running header.
 const RUNNING_HEADER_PAGES: usize = 2;
@@ -548,6 +555,7 @@ pub fn prepare_with_control(
         join_wrapped_lines,
         title_line: title_line_rule,
         repeated_chapter_headings,
+        nearby_running_lines,
     } = options;
     validate_language(language)?;
     let raw: RawBook = store.json(raw_ref, "whisperbook.raw_book")?;
@@ -568,8 +576,9 @@ pub fn prepare_with_control(
         .then(|| wrapped_line_threshold(&source))
         .flatten();
     let mut counts: HashMap<&str, usize> = HashMap::new();
-    // The pages on which each heading-form line stands at a page edge, in reading order.
-    let mut heading_pages: HashMap<&str, Vec<usize>> = HashMap::new();
+    // The pages on which a line stands at a page edge, in reading order: per line and edge
+    // (true for the top) from 1.5.0, per heading-form line (edge false) in 1.4.0.
+    let mut edge_pages: HashMap<(&str, bool), Vec<usize>> = HashMap::new();
     if paginated {
         let page_breaks: Vec<usize> = source.match_indices('\u{000c}').map(|(i, _)| i).collect();
         for b in &raw.blocks {
@@ -577,10 +586,12 @@ pub fn prepare_with_control(
             let (first, last) = page_edges(&source, b);
             // A repeated whole-page paragraph is content, not a running header/footer.
             if first != last {
-                *counts.entry(b.text.trim()).or_default() += 1;
-                if repeated_chapter_headings && heading_form(b.text.trim()) {
+                let trimmed = b.text.trim();
+                *counts.entry(trimmed).or_default() += 1;
+                if nearby_running_lines || (repeated_chapter_headings && heading_form(trimmed)) {
                     let page = page_breaks.partition_point(|at| *at < b.source_range.start);
-                    heading_pages.entry(b.text.trim()).or_default().push(page);
+                    let edge = nearby_running_lines && first;
+                    edge_pages.entry((trimmed, edge)).or_default().push(page);
                 }
             }
         }
@@ -604,10 +615,16 @@ pub fn prepare_with_control(
             (false, false)
         };
         let page_edge = first || last;
-        let running_header = !repeated_chapter_headings
-            || heading_pages
-                .get(trimmed)
-                .is_none_or(|pages| on_nearby_pages(pages));
+        let running_header = if nearby_running_lines {
+            edge_pages
+                .get(&(trimmed, first))
+                .is_some_and(|pages| on_nearby_pages(pages))
+        } else {
+            !repeated_chapter_headings
+                || edge_pages
+                    .get(&(trimmed, false))
+                    .is_none_or(|pages| on_nearby_pages(pages))
+        };
         let furniture =
             (page_edge && trimmed.chars().all(|c| c.is_ascii_digit()) && trimmed.len() < 8)
                 || (page_edge

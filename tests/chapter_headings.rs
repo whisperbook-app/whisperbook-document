@@ -12,6 +12,8 @@ use whisperbook_document::{execute, protocol::*};
 
 /// The adapter version released before the rule.
 const RELEASED_BEFORE_THE_RULE: &str = "1.3.0";
+/// The release that brought the rule, before 1.5.0 extended it to every line.
+const WITH_THE_RULE: &str = "1.4.0";
 
 struct Pipeline {
     dir: tempfile::TempDir,
@@ -170,15 +172,16 @@ fn a_heading_form_running_header_on_nearby_pages_is_still_furniture() {
 
 #[test]
 fn other_repeated_page_edge_lines_are_unchanged() {
-    // The rule is about heading-form lines only: any other line that comes back at a page
-    // edge is furniture as before, however far apart.
+    // In 1.4.0 the rule is about heading-form lines only: any other line that comes back at
+    // a page edge is furniture as before, however far apart. From 1.5.0 every line gets the
+    // nearby-pages test: see tests/short_lines.rs.
     let mut pages = vec![page(&["Chapter 1", "Opening line of the book."])];
     pages.extend((0..6).map(|n| page(&[&format!("Line {n} of the middle."), "More."])));
     pages.push(page(&["Chapter 2", "Closing line of the book."]));
     let text = pages.join("\u{000c}");
-    let current = Pipeline::current().book(&text);
+    let rule = Pipeline::pinned_to(WITH_THE_RULE).book(&text);
     let earlier = Pipeline::pinned_to(RELEASED_BEFORE_THE_RULE).book(&text);
-    assert_eq!(roles_of(&current, "More."), ["furniture"; 6]);
+    assert_eq!(roles_of(&rule, "More."), ["furniture"; 6]);
     assert_eq!(roles_of(&earlier, "More."), ["furniture"; 6]);
-    assert_eq!(titles(&current), ["Chapter 1", "Chapter 2"]);
+    assert_eq!(titles(&rule), ["Chapter 1", "Chapter 2"]);
 }
