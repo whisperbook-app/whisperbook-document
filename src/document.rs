@@ -51,6 +51,19 @@ pub struct RawBook {
     pub blocks: Vec<RawBlock>,
     pub language: String,
     pub coverage: Coverage,
+    /// Adapter 1.6.0 and later, PDF sources: one character per block, where its printed
+    /// line stands against its page's text margins: `0` to `3`, 1 when it starts at the left
+    /// margin plus 2 when it reaches the right margin, `-` when the page's margins are not
+    /// known. Absent for other sources and from earlier adapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_layout: Option<String>,
+}
+/// Request-derived switches for `extract_book_with`, each decided by the pinned adapter
+/// version so that a pinned request keeps its output bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExtractOptions {
+    /// Adapter 1.6.0 and later: a PDF raw book carries its `line_layout`.
+    pub line_layout: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -207,6 +220,15 @@ pub fn extract_book_with_control(
     source_ref: &ArtifactRef,
     control: &Control<'_>,
 ) -> Result<Vec<ArtifactRef>> {
+    extract_book_with(store, source_ref, ExtractOptions::default(), control)
+}
+/// Extraction with request-derived options under host-local cancellation.
+pub fn extract_book_with(
+    store: &Store,
+    source_ref: &ArtifactRef,
+    options: ExtractOptions,
+    control: &Control<'_>,
+) -> Result<Vec<ArtifactRef>> {
     control.check()?;
     let source: SourceSnapshot = store.json(source_ref, "whisperbook.source_snapshot")?;
     validate_language(&source.language)?;
@@ -224,6 +246,9 @@ pub fn extract_book_with_control(
     let mut text = String::new();
     let mut source_units = Vec::new();
     let mut roles = Vec::new();
+    // Each printed line's layout, at its place in the whole source text.
+    let mut line_places: Vec<(std::ops::Range<usize>, Option<u8>)> = Vec::new();
+    let has_layout = units.iter().any(|u| !u.lines.is_empty());
     for (unit_index, unit) in units.into_iter().enumerate() {
         control.check()?;
         let needed = text
@@ -242,6 +267,11 @@ pub fn extract_book_with_control(
         }
         let start = text.len();
         text.push_str(&unit.text);
+        line_places.extend(
+            unit.lines
+                .into_iter()
+                .map(|l| ((l.range.start + start)..(l.range.end + start), l.layout)),
+        );
         roles.extend(
             unit.roles
                 .into_iter()
@@ -314,6 +344,19 @@ pub fn extract_book_with_control(
     } else {
         Coverage::partial()
     };
+    let line_layout = (options.line_layout && has_layout).then(|| {
+        blocks
+            .iter()
+            .map(|b| {
+                let at = line_places.partition_point(|(r, _)| r.start <= b.source_range.start);
+                at.checked_sub(1)
+                    .map(|i| &line_places[i])
+                    .filter(|(r, _)| b.source_range.start < r.end)
+                    .and_then(|(_, layout)| *layout)
+                    .map_or('-', |flags| char::from(b'0' + flags))
+            })
+            .collect::<String>()
+    });
     let raw = RawBook {
         schema_id: "whisperbook.raw_book".into(),
         schema_version: 1,
@@ -323,6 +366,7 @@ pub fn extract_book_with_control(
         blocks,
         language: source.language,
         coverage,
+        line_layout,
     };
     Ok(vec![
         source_text,
@@ -378,6 +422,13 @@ fn validate_raw_with_control(
             ));
         }
         end = b.source_range.end;
+    }
+    if let Some(layout) = &raw.line_layout
+        && (layout.len() != raw.blocks.len() || !layout.bytes().all(|c| b"0123-".contains(&c)))
+    {
+        return Err(Error::invalid(
+            "raw line_layout must hold one of 0-3 or - per block",
+        ));
     }
     let mut unit_ids = HashSet::new();
     let mut unit_end = 0;
@@ -451,6 +502,14 @@ pub struct PrepareOptions {
     /// One-word replies and short lines of narration come back at page edges too, on pages
     /// far apart; earlier adapters left them out of the reading as furniture.
     pub nearby_running_lines: bool,
+    /// Adapter 1.6.0 and later, PDF sources with a `line_layout`: a line that starts at the
+    /// left text margin under a line that reaches the right one continues that line's
+    /// paragraph, whatever that line ends with or this one starts with, unless this one
+    /// opens a quotation or a heading. Typeset books mark paragraphs by indenting their
+    /// first line and stopping their last one short, not by blank lines, so earlier adapters,
+    /// which joined only a lowercase line after one without closing punctuation, cut a
+    /// paragraph wherever a printed line ended a sentence or the next started with a capital.
+    pub layout_lines: bool,
 }
 /// A repeated page-edge line comes back within this many pages when it is a running header.
 const RUNNING_HEADER_PAGES: usize = 2;
@@ -556,6 +615,7 @@ pub fn prepare_with_control(
         title_line: title_line_rule,
         repeated_chapter_headings,
         nearby_running_lines,
+        layout_lines,
     } = options;
     validate_language(language)?;
     let raw: RawBook = store.json(raw_ref, "whisperbook.raw_book")?;
@@ -598,8 +658,18 @@ pub fn prepare_with_control(
     }
     let mut blocks: Vec<ReadingBlock> = Vec::new();
     let mut source_map = Vec::new();
-    for b in &raw.blocks {
+    let line_layout = layout_lines
+        .then_some(raw.line_layout.as_deref())
+        .flatten()
+        .map(str::as_bytes);
+    // The layout of the last printed line in each reading block, as `blocks`.
+    let mut last_lines: Vec<Option<u8>> = Vec::new();
+    for (raw_index, b) in raw.blocks.iter().enumerate() {
         control.check()?;
+        let line = line_layout
+            .and_then(|layout| layout.get(raw_index))
+            .and_then(|c| c.checked_sub(b'0'))
+            .filter(|flags| *flags <= 3);
         let trimmed = b.text.trim();
         if trimmed.is_empty() {
             continue;
@@ -669,6 +739,36 @@ pub fn prepare_with_control(
                 && !gap.contains('\u{000c}')
         });
         if wraps {
+            role = if blocks[previous_index.unwrap()].role == "dialogue" {
+                "dialogue"
+            } else {
+                "narration"
+            };
+        }
+        // The line above reaches the right margin and this one starts at the left margin:
+        // the line above was wrapped. A line opening a quotation (another speaker's, maybe)
+        // or a heading stays apart, as before, and so does a line opening with a dash after
+        // a finished sentence (a line of dialogue); after an unfinished one, the dash is the
+        // sentence's own.
+        let layout_wraps = previous_index.is_some_and(|index| {
+            let prev = &blocks[index];
+            let gap = clean_gap(
+                &source,
+                prev.source_ranges.last().unwrap().end,
+                range.start,
+                &blocks,
+            );
+            let mid_sentence_dash = trimmed.starts_with(['—', '–', '-'])
+                && !prev.text.ends_with(['.', '!', '?', ':', ';', '»', '”']);
+            b.role.is_none()
+                && (role == "narration" || mid_sentence_dash)
+                && matches!(prev.role.as_str(), "narration" | "dialogue")
+                && last_lines[index].is_some_and(|f| f & extract::REACHES_RIGHT_MARGIN != 0)
+                && line.is_some_and(|f| f & extract::STARTS_AT_LEFT_MARGIN != 0)
+                && gap.chars().all(char::is_whitespace)
+                && (gap.matches('\n').count() == 1 || gap.contains('\u{000c}'))
+        });
+        if layout_wraps {
             role = if blocks[previous_index.unwrap()].role == "dialogue" {
                 "dialogue"
             } else {
@@ -757,7 +857,7 @@ pub fn prepare_with_control(
                     !prev.text.ends_with(['.', '!', '?', ':', ';', '»', '”']) && lower;
                 if gap.chars().all(char::is_whitespace)
                     && (gap.matches('\n').count() <= 1 || gap.contains('\u{000c}'))
-                    && (soft || hard || continuation || wraps)
+                    && (soft || hard || continuation || wraps || layout_wraps)
                 {
                     Some(if soft || hard {
                         1
@@ -790,6 +890,7 @@ pub fn prepare_with_control(
             let start = prev.text.len();
             prev.text.push_str(trimmed);
             prev.source_ranges.push(range.clone());
+            last_lines[previous_index.unwrap()] = line;
             source_map.push(MapSegment {
                 block_id: prev.block_id.clone(),
                 reading_range: ByteRange {
@@ -824,6 +925,7 @@ pub fn prepare_with_control(
                 language: None,
                 language_ranges: Vec::new(),
             });
+            last_lines.push(line);
         }
     }
     control.check()?;

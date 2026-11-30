@@ -104,10 +104,15 @@ pub const TITLE_LINE_ADAPTER_VERSION: &str = "1.3.0";
 /// back far apart is a heading). Requests pinned to it keep working and keep its output
 /// byte for byte.
 pub const REPEATED_HEADINGS_ADAPTER_VERSION: &str = "1.4.0";
+/// The release before the PDF line-layout rule (1.5.0: a short line that comes back at
+/// page edges far apart is not a running header). Requests pinned to it keep working and
+/// keep its output byte for byte.
+pub const NEARBY_RUNNING_LINES_ADAPTER_VERSION: &str = "1.5.0";
 const CURRENT_ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Profile entries: the current release first, then the earlier ones, newest first.
-const ENTRY_VERSIONS: [&str; 5] = [
+const ENTRY_VERSIONS: [&str; 6] = [
     CURRENT_ADAPTER_VERSION,
+    NEARBY_RUNNING_LINES_ADAPTER_VERSION,
     REPEATED_HEADINGS_ADAPTER_VERSION,
     TITLE_LINE_ADAPTER_VERSION,
     BLOCK_LANGUAGE_ADAPTER_VERSION,
@@ -123,6 +128,14 @@ const BEFORE_REPEATED_HEADINGS: [&str; 3] = [
 ];
 /// Releases that never had the nearby-running-line rule of 1.5.0.
 const BEFORE_NEARBY_RUNNING_LINES: [&str; 4] = [
+    REPEATED_HEADINGS_ADAPTER_VERSION,
+    TITLE_LINE_ADAPTER_VERSION,
+    BLOCK_LANGUAGE_ADAPTER_VERSION,
+    PRIOR_ADAPTER_VERSION,
+];
+/// Releases that never had the PDF line-layout rule of 1.6.0.
+const BEFORE_LINE_LAYOUT: [&str; 5] = [
+    NEARBY_RUNNING_LINES_ADAPTER_VERSION,
     REPEATED_HEADINGS_ADAPTER_VERSION,
     TITLE_LINE_ADAPTER_VERSION,
     BLOCK_LANGUAGE_ADAPTER_VERSION,
@@ -418,7 +431,11 @@ fn run(
         }
         "document.extract" => {
             let p: Extract = serde_json::from_value(r.payload.clone())?;
-            document::extract_book_with_control(&store, &p.source_snapshot, control)?
+            let options = document::ExtractOptions {
+                line_layout: !BEFORE_LINE_LAYOUT
+                    .contains(&r.execution_profile.adapter_version.as_str()),
+            };
+            document::extract_book_with(&store, &p.source_snapshot, options, control)?
         }
         "document.prepare" => {
             let p: Prepare = serde_json::from_value(r.payload.clone())?;
@@ -435,6 +452,8 @@ fn run(
                 repeated_chapter_headings: !BEFORE_REPEATED_HEADINGS
                     .contains(&r.execution_profile.adapter_version.as_str()),
                 nearby_running_lines: !BEFORE_NEARBY_RUNNING_LINES
+                    .contains(&r.execution_profile.adapter_version.as_str()),
+                layout_lines: !BEFORE_LINE_LAYOUT
                     .contains(&r.execution_profile.adapter_version.as_str()),
             };
             vec![document::prepare_with_control(

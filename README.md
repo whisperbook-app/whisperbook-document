@@ -1,6 +1,6 @@
 # whisperbook-document
 
-Independent Rust document processor (version 1.5.0) that turns plain text, HTML/XHTML, EPUB and PDF sources into a source-mapped reading book. It has no sibling runtime, SDK, database or path dependency.
+Independent Rust document processor (version 1.6.0) that turns plain text, HTML/XHTML, EPUB and PDF sources into a source-mapped reading book. It has no sibling runtime, SDK, database or path dependency.
 
 ```mermaid
 flowchart LR
@@ -35,6 +35,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --l
 | 1.3.0 | Plain-text title line above the first heading is front matter and `title` | |
 | 1.4.0 | Page-edge headings are furniture only if repeated within two pages | 36 chapters (largest 79% of text) -> 201 (largest 3.5%) |
 | 1.5.0 | Same test for every line, same edge required | 674 lines read again, 430 rejoin their paragraph; 201 chapters kept |
+| 1.6.0 | PDF: a line at the left margin under one that reaches the right margin continues its paragraph (raw book `line_layout`) | 4,560 cut paragraphs rejoined (39,552 blocks -> 34,992); text bytes unchanged |
 
 Requests pinned to an earlier adapter keep that release's output byte for byte; `1.0.0` is not accepted.
 

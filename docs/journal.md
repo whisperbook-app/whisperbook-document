@@ -2,6 +2,39 @@
 
 Dated notes and superseded documentation for this repository.
 
+## 2026-11-30: 1.6.0, PDF paragraphs follow the page layout
+
+The owner heard the narration stop at a period in the middle of a paragraph, and once in the
+middle of a sentence ("...hold me up, though⏎I didn't know..."), on the Amber omnibus PDF.
+A typeset PDF has no blank line between paragraphs; up to 1.5.0 a printed line joined the
+paragraph above only when that line had no closing punctuation and this one began in
+lowercase. Every printed line that ended a sentence, and every one followed by a capital
+(a name, "I"), cut its paragraph, and each cut became its own take.
+
+From adapter 1.6.0, extraction keeps pdf-extract's own plain-text output (the text bytes are
+unchanged) and records where each printed line starts and ends. A page's text margins are
+the smallest start and largest end two of its lines share; the margin most pages on the
+same side of the spread show is used instead when one of the page's lines stands there (a
+page of indented one-line replies would otherwise take its indent for its margin). The raw
+book carries one character per block, `line_layout`: 1 when the line starts within half an
+em of the left margin, plus 2 when it ends within one em of the right one, `-` when the
+page's margins are unknown. Preparation joins a line that starts at the left margin to a
+line above it that reaches the right margin, across a page break too, and the line takes
+the paragraph's role. A line opening a quotation or a heading stays apart; so does a line
+opening with a dash after a finished sentence (dialogue), while a dash after an unfinished
+one continues it.
+
+On the Amber omnibus (2,381 pages): a line under a full line that starts in lowercase (a
+certain wrap) is flagged a wrap 99.9% of the time; a line opening a quotation 1.8%. 1.6.0
+rejoins 4,560 cuts: 2,172 after a line that ended a sentence, 1,992 mid-sentence before a
+capital, 86 before a dash, the rest across page breaks; 39,552 reading blocks become 34,992
+and the 201 chapters stay. Requests pinned to 1.5.0 or earlier keep their output byte for
+byte; the 1.5.0 pin reproduces the 39,561 blocks the app had prepared from that PDF. Known
+limits: a wrapped line that opens a quotation stays apart (314 on that omnibus); a section
+set without paragraph indents joins two paragraphs when the first one's last line happens
+to fill the measure; a ragged-right PDF has few lines that reach its right margin, so it
+keeps 1.5.0's cuts.
+
 ## 2026-11-27: former README
 
 ### whisperbook-document

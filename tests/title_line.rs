@@ -256,6 +256,7 @@ fn every_released_adapter_version_is_still_accepted_newest_first() {
             versions,
             [
                 env!("CARGO_PKG_VERSION"),
+                "1.5.0",
                 "1.4.0",
                 "1.3.0",
                 "1.2.0",

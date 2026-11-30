@@ -7,9 +7,11 @@ use crate::{
 use quick_xml::{Reader, events::Event};
 use scraper::{Html, Selector};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     io::{Cursor, Read},
     path::{Component, Path},
+    rc::Rc,
 };
 #[derive(Debug, Clone)]
 pub struct Unit {
@@ -19,7 +21,26 @@ pub struct Unit {
     pub path: Option<String>,
     /// Roles reference exact UTF-8 byte ranges in this unit’s extracted text.
     pub roles: Vec<(std::ops::Range<usize>, String)>,
+    /// PDF pages only: each printed line against the page's text margins, in text order.
+    pub lines: Vec<LineLayout>,
 }
+/// Where one printed line of a PDF page stands against the page's text margins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineLayout {
+    /// The line's exact UTF-8 byte range in its unit's text.
+    pub range: std::ops::Range<usize>,
+    /// [`STARTS_AT_LEFT_MARGIN`] and [`REACHES_RIGHT_MARGIN`] combined; `None` when the
+    /// margins of the line's page are not known.
+    pub layout: Option<u8>,
+}
+/// The line starts at the left text margin: within half an em of it, or left of it.
+pub const STARTS_AT_LEFT_MARGIN: u8 = 1;
+/// The line reaches the right text margin: it ends within one em of it, or beyond it.
+pub const REACHES_RIGHT_MARGIN: u8 = 2;
+/// A line starting more than this many ems right of the left margin is indented.
+const INDENT_EM: f64 = 0.5;
+/// A line ending more than this many ems short of the right margin stops short.
+const SHORT_EM: f64 = 1.0;
 pub fn extract(bytes: &[u8], media: &str) -> Result<Vec<Unit>> {
     extract_with_control(bytes, media, &Control::none())
 }
@@ -37,6 +58,7 @@ pub fn extract_with_control(bytes: &[u8], media: &str, control: &Control<'_>) ->
             page: None,
             path: None,
             roles: Vec::new(),
+            lines: Vec::new(),
         }]),
         "text/html" | "application/xhtml+xml" => {
             let (text, roles) = html_blocks(
@@ -48,6 +70,7 @@ pub fn extract_with_control(bytes: &[u8], media: &str, control: &Control<'_>) ->
                 page: None,
                 path: None,
                 roles,
+                lines: Vec::new(),
             }])
         }
         "application/epub+zip" => epub(bytes),
@@ -89,6 +112,7 @@ fn pdf_inner(bytes: &[u8], control: &Control<'_>) -> Result<Vec<Unit>> {
     let mut batch_pages = 0usize;
     let mut batch_bytes = 0usize;
     let mut any_text = false;
+    let mut page_lines = Vec::new();
     (control.progress)(Progress {
         phase: "pdf_extract",
         completed_pages: 0,
@@ -109,18 +133,23 @@ fn pdf_inner(bytes: &[u8], control: &Control<'_>) -> Result<Vec<Unit>> {
                     MAX_BYTES
                 ))
             })?;
-        let mut writer = PdfTextWriter {
+        let writer = Rc::new(RefCell::new(PdfTextWriter {
             text: Vec::new(),
             limit: remaining.min(PDF_BATCH_BYTES),
             cancelled: control.cancelled,
             failure: None,
+        }));
+        let (result, lines) = {
+            let mut sink = SharedWriter(writer.clone());
+            let mut output = LineRecorder::new(
+                pdf_extract::PlainTextOutput::new(&mut sink as &mut dyn std::io::Write),
+                writer.clone(),
+            );
+            let result = pdf_extract::output_doc_page(&doc, &mut output, page);
+            (result, output.finish())
         };
-        let result = {
-            let mut output =
-                pdf_extract::PlainTextOutput::new(&mut writer as &mut dyn std::io::Write);
-            pdf_extract::output_doc_page(&doc, &mut output, page)
-        };
-        if let Some(error) = writer.failure {
+        let mut writer = writer.borrow_mut();
+        if let Some(error) = writer.failure.take() {
             return Err(error);
         }
         result.map_err(|_| {
@@ -129,8 +158,10 @@ fn pdf_inner(bytes: &[u8], control: &Control<'_>) -> Result<Vec<Unit>> {
                 &format!("PDF extraction failed on page {} of {}", page, total_pages),
             )
         })?;
-        let text = String::from_utf8(writer.text)
+        let text = String::from_utf8(std::mem::take(&mut writer.text))
             .map_err(|_| Error::invalid("PDF extractor returned invalid UTF-8"))?;
+        drop(writer);
+        page_lines.push(lines);
         if batch_pages > 0
             && (batch_pages == PDF_BATCH_PAGES || batch_bytes + text.len() > PDF_BATCH_BYTES)
         {
@@ -156,6 +187,7 @@ fn pdf_inner(bytes: &[u8], control: &Control<'_>) -> Result<Vec<Unit>> {
             page: Some(page),
             path: None,
             roles: Vec::new(),
+            lines: Vec::new(),
         });
         if batch_pages == PDF_BATCH_PAGES || batch_bytes == PDF_BATCH_BYTES {
             (control.progress)(Progress {
@@ -187,7 +219,252 @@ fn pdf_inner(bytes: &[u8], control: &Control<'_>) -> Result<Vec<Unit>> {
             "PDF has no extractable text; OCR is not implemented",
         ));
     }
+    let layouts = line_layouts(&page_lines, &units);
+    for (unit, lines) in units.iter_mut().zip(layouts) {
+        unit.lines = lines;
+    }
     Ok(units)
+}
+/// One printed line as the PDF placed it: its text range, where its first glyph starts and
+/// its last ends, and its font size, all in points (NaN until a visible glyph is seen).
+#[derive(Debug, Clone)]
+struct LineGeometry {
+    range: std::ops::Range<usize>,
+    left: f64,
+    right: f64,
+    size: f64,
+}
+/// The page text writer, shared by the plain-text output that writes it and the recorder
+/// that watches where that output breaks lines.
+struct SharedWriter<'a>(Rc<RefCell<PdfTextWriter<'a>>>);
+impl std::io::Write for SharedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+/// pdf-extract's own plain-text output, unchanged, so the text is byte for byte what earlier
+/// releases extracted; beside it, the place of each line it writes.
+struct LineRecorder<'w, 'a> {
+    inner: pdf_extract::PlainTextOutput<&'w mut dyn std::io::Write>,
+    text: Rc<RefCell<PdfTextWriter<'a>>>,
+    lines: Vec<LineGeometry>,
+    open: Option<LineGeometry>,
+}
+impl<'w, 'a> LineRecorder<'w, 'a> {
+    fn new(
+        inner: pdf_extract::PlainTextOutput<&'w mut dyn std::io::Write>,
+        text: Rc<RefCell<PdfTextWriter<'a>>>,
+    ) -> Self {
+        Self {
+            inner,
+            text,
+            lines: Vec::new(),
+            open: None,
+        }
+    }
+    fn written(&self) -> usize {
+        self.text.borrow().text.len()
+    }
+    fn close(&mut self, end: usize) {
+        if let Some(mut line) = self.open.take() {
+            line.range.end = end;
+            if line.range.start < line.range.end {
+                self.lines.push(line);
+            }
+        }
+    }
+    fn finish(mut self) -> Vec<LineGeometry> {
+        let end = self.written();
+        self.close(end);
+        self.lines
+    }
+}
+impl pdf_extract::OutputDev for LineRecorder<'_, '_> {
+    fn begin_page(
+        &mut self,
+        page: u32,
+        media_box: &pdf_extract::MediaBox,
+        art_box: Option<(f64, f64, f64, f64)>,
+    ) -> std::result::Result<(), pdf_extract::OutputError> {
+        self.inner.begin_page(page, media_box, art_box)
+    }
+    fn end_page(&mut self) -> std::result::Result<(), pdf_extract::OutputError> {
+        self.inner.end_page()?;
+        let end = self.written();
+        self.close(end);
+        Ok(())
+    }
+    fn output_character(
+        &mut self,
+        trm: &pdf_extract::Transform,
+        width: f64,
+        spacing: f64,
+        font_size: f64,
+        char: &str,
+    ) -> std::result::Result<(), pdf_extract::OutputError> {
+        let before = self.written();
+        self.inner
+            .output_character(trm, width, spacing, font_size, char)?;
+        let (first_break, line_start, after) = {
+            let text = self.text.borrow();
+            let written = &text.text[before.min(text.text.len())..];
+            (
+                written.iter().position(|b| *b == b'\n'),
+                before
+                    + written
+                        .iter()
+                        .rposition(|b| *b == b'\n')
+                        .map_or(0, |i| i + 1),
+                text.text.len(),
+            )
+        };
+        // A line break written before this glyph ends the open line where it was written.
+        if let Some(at) = first_break {
+            self.close(before + at);
+        }
+        let line = self.open.get_or_insert(LineGeometry {
+            range: line_start..after,
+            left: f64::NAN,
+            right: f64::NAN,
+            size: f64::NAN,
+        });
+        if !char.trim().is_empty() {
+            // The plain-text output's own measure: a glyph advance in ems times the font
+            // size the text matrix gives it.
+            let size = ((font_size * trm.m11 + font_size * trm.m21)
+                * (font_size * trm.m12 + font_size * trm.m22))
+                .sqrt();
+            let start = trm.m31;
+            let end = start + width * size;
+            if size.is_finite() && size > 0.0 && start.is_finite() && end.is_finite() {
+                if line.left.is_nan() {
+                    line.left = start;
+                    line.size = size;
+                }
+                line.right = if line.right.is_nan() {
+                    end
+                } else {
+                    line.right.max(end)
+                };
+            }
+        }
+        Ok(())
+    }
+    fn begin_word(&mut self) -> std::result::Result<(), pdf_extract::OutputError> {
+        self.inner.begin_word()
+    }
+    fn end_word(&mut self) -> std::result::Result<(), pdf_extract::OutputError> {
+        self.inner.end_word()
+    }
+    fn end_line(&mut self) -> std::result::Result<(), pdf_extract::OutputError> {
+        self.inner.end_line()
+    }
+}
+/// The smallest start and the largest end that at least two lines of a page share, to the
+/// nearest point: the page's text margins as its own lines show them.
+fn page_margins(lines: &[LineGeometry]) -> (Option<i64>, Option<i64>) {
+    let shared = |values: Vec<i64>| -> Vec<i64> {
+        let mut counts: HashMap<i64, usize> = HashMap::new();
+        for v in values {
+            *counts.entry(v).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .filter(|(_, n)| *n >= 2)
+            .map(|(v, _)| v)
+            .collect()
+    };
+    let visible = || {
+        lines
+            .iter()
+            .filter(|l| l.left.is_finite() && l.right.is_finite())
+    };
+    let starts = shared(visible().map(|l| l.left.round() as i64).collect());
+    let ends = shared(visible().map(|l| l.right.round() as i64).collect());
+    (starts.into_iter().min(), ends.into_iter().max())
+}
+/// Each line of each page against its page's text margins. A page's own margins are the
+/// smallest start and largest end two of its lines share; a page with few full lines (a
+/// page of one-line replies, all indented) would take its indent for its margin, so the
+/// margin most pages on the same side of the spread (odd or even) show is used instead
+/// whenever one of the page's lines starts, or ends, there.
+fn line_layouts(pages: &[Vec<LineGeometry>], units: &[Unit]) -> Vec<Vec<LineLayout>> {
+    let margins: Vec<_> = pages.iter().map(|lines| page_margins(lines)).collect();
+    let parity = |unit: &Unit| unit.page.unwrap_or(0) % 2;
+    // The most common page margin on one side of the spread (`Some(side)`) or in the book.
+    let typical = |side: Option<u32>, pick: fn(&(Option<i64>, Option<i64>)) -> Option<i64>| {
+        let mut counts: HashMap<i64, usize> = HashMap::new();
+        for (m, unit) in margins.iter().zip(units) {
+            if side.is_none_or(|side| parity(unit) == side)
+                && let Some(v) = pick(m)
+            {
+                *counts.entry(v).or_default() += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(v, n)| (*n, -*v))
+            .map(|(v, _)| v)
+    };
+    // A side of the spread with no page that shows its margins takes the book's.
+    let sides = |pick: fn(&(Option<i64>, Option<i64>)) -> Option<i64>| {
+        let book = typical(None, pick);
+        [
+            typical(Some(0), pick).or(book),
+            typical(Some(1), pick).or(book),
+        ]
+    };
+    let typical_left = sides(|m| m.0);
+    let typical_right = sides(|m| m.1);
+    pages
+        .iter()
+        .zip(&margins)
+        .zip(units)
+        .map(|((lines, (own_left, own_right)), unit)| {
+            let side = parity(unit) as usize;
+            let visible = || {
+                lines
+                    .iter()
+                    .filter(|l| l.left.is_finite() && l.size.is_finite())
+            };
+            let left = match typical_left[side] {
+                Some(t) if visible().any(|l| (l.left - t as f64).abs() <= INDENT_EM * l.size) => {
+                    Some(own_left.map_or(t, |own| own.min(t)))
+                }
+                _ => *own_left,
+            };
+            let right = match typical_right[side] {
+                Some(t) if visible().any(|l| (l.right - t as f64).abs() <= SHORT_EM * l.size) => {
+                    Some(own_right.map_or(t, |own| own.max(t)))
+                }
+                _ => *own_right,
+            };
+            lines
+                .iter()
+                .map(|line| LineLayout {
+                    range: line.range.clone(),
+                    layout: match (left, right) {
+                        (Some(left), Some(right))
+                            if line.left.is_finite() && line.size.is_finite() =>
+                        {
+                            let mut flags = 0;
+                            if line.left - left as f64 <= INDENT_EM * line.size {
+                                flags |= STARTS_AT_LEFT_MARGIN;
+                            }
+                            if right as f64 - line.right <= SHORT_EM * line.size {
+                                flags |= REACHES_RIGHT_MARGIN;
+                            }
+                            Some(flags)
+                        }
+                        _ => None,
+                    },
+                })
+                .collect()
+        })
+        .collect()
 }
 struct PdfTextWriter<'a> {
     text: Vec<u8>,
@@ -453,6 +730,7 @@ fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
             page: None,
             path: Some(path),
             roles,
+            lines: Vec::new(),
         });
     }
     Ok(units)
