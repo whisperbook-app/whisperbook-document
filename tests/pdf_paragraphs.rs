@@ -3,8 +3,8 @@
 //! A PDF's extracted text breaks every printed line, with no blank line between paragraphs
 //! in most typeset books. Up to 1.5.0 a line joined the paragraph above only when that line
 //! had no closing punctuation and this one started in lowercase, so a paragraph was cut
-//! wherever a printed line happened to end a sentence ("...broken.⏎So I sat up") or happened
-//! to start with a capital ("...though⏎I didn't know"). Each cut became its own take, and
+//! wherever a printed line happened to end a sentence ("...anyway.⏎Toward morning") or happened
+//! to start with a capital ("...though⏎I knew"). Each cut became its own take, and
 //! the narration stopped there. From 1.6.0 extraction records where each printed line starts
 //! and ends against the page's text margins, and preparation joins a line that starts at the
 //! left margin to a line above it that reaches the right margin: the line above was wrapped,
@@ -38,26 +38,26 @@ fn novel() -> Vec<Vec<Line>> {
             (false, "Toward morning the wind dropped and I slept."),
             (true, "The house was quiet when I came down."),
             // A quoted paragraph wrapped before a name.
-            (true, "“Did you sleep at all?” Flora asked, and then"),
-            (false, "Random came in with the cups."),
+            (true, "“Did you sleep at all?” Helen asked, and then"),
+            (false, "Thomas came in with the cups."),
             // A paragraph whose last line reaches the margin, then an indented one.
             (true, "I took a cup and thanked her; we stood at the"),
             (false, "window for a time and watched the rain thin out."),
             (true, "It cleared by noon."),
             // A line that opens with a dash mid-sentence continues its paragraph; after a
             // sentence's end, a dash opens a line of dialogue.
-            (true, "I was in some sort of private room, it seemed"),
-            (false, "—so somebody was paying the bill. But who?"),
-            (true, "No one I knew had that kind of money to burn."),
+            (true, "The corner shop had closed at noon, it seemed"),
+            (false, "—so somebody had a key to it. But who?"),
+            (true, "None of our neighbours kept such early hours."),
             (false, "— Personne, dit-elle."),
             // A line that opens a quotation at the margin stays its own block: it may be
             // another speaker's line.
             (true, "Then she turned to me and said, softly, as if"),
             (false, "“You should go before they come back for you.”"),
             // A paragraph that runs over the page break.
-            (true, "The road to Amber was long and that left only"),
+            (true, "The road to the coast was long, and that left"),
         ],
-        vec![(false, "Star to carry us both, so we took turns walking.")],
+        vec![(false, "Pepper to carry the two of us, so we took turns.")],
     ]
 }
 
@@ -66,15 +66,15 @@ fn heard_from_1_6_0() -> Vec<&'static str> {
     vec![
         "The rain kept on through the night and though I knew the roof would hold. I lay awake, anyway. Toward morning the wind dropped and I slept.",
         "The house was quiet when I came down.",
-        "“Did you sleep at all?” Flora asked, and then Random came in with the cups.",
+        "“Did you sleep at all?” Helen asked, and then Thomas came in with the cups.",
         "I took a cup and thanked her; we stood at the window for a time and watched the rain thin out.",
         "It cleared by noon.",
-        "I was in some sort of private room, it seemed —so somebody was paying the bill. But who?",
-        "No one I knew had that kind of money to burn.",
+        "The corner shop had closed at noon, it seemed —so somebody had a key to it. But who?",
+        "None of our neighbours kept such early hours.",
         "— Personne, dit-elle.",
         "Then she turned to me and said, softly, as if",
         "“You should go before they come back for you.”",
-        "The road to Amber was long and that left only Star to carry us both, so we took turns walking.",
+        "The road to the coast was long, and that left Pepper to carry the two of us, so we took turns.",
     ]
 }
 
@@ -279,8 +279,8 @@ fn a_wrapped_line_joins_its_paragraph_whatever_it_starts_or_ends_with() {
     let book = current.reading(&raw);
     assert_eq!(heard(&book), heard_from_1_6_0());
     assert_eq!(role_of(&book, "“Did you sleep"), "dialogue");
-    assert_eq!(role_of(&book, "The road to Amber"), "narration");
-    assert_eq!(role_of(&book, "I was in some sort"), "narration");
+    assert_eq!(role_of(&book, "The road to the coast"), "narration");
+    assert_eq!(role_of(&book, "The corner shop"), "narration");
     assert_eq!(role_of(&book, "— Personne"), "dialogue");
 }
 
@@ -313,18 +313,18 @@ fn a_request_pinned_to_1_5_0_keeps_its_cuts_and_its_raw_book() {
             "I knew the roof would hold. I lay awake, anyway.",
             "Toward morning the wind dropped and I slept.",
             "The house was quiet when I came down.",
-            "“Did you sleep at all?” Flora asked, and then",
-            "Random came in with the cups.",
+            "“Did you sleep at all?” Helen asked, and then",
+            "Thomas came in with the cups.",
             "I took a cup and thanked her; we stood at the window for a time and watched the rain thin out.",
             "It cleared by noon.",
-            "I was in some sort of private room, it seemed",
-            "—so somebody was paying the bill. But who?",
-            "No one I knew had that kind of money to burn.",
+            "The corner shop had closed at noon, it seemed",
+            "—so somebody had a key to it. But who?",
+            "None of our neighbours kept such early hours.",
             "— Personne, dit-elle.",
             "Then she turned to me and said, softly, as if",
             "“You should go before they come back for you.”",
-            "The road to Amber was long and that left only",
-            "Star to carry us both, so we took turns walking.",
+            "The road to the coast was long, and that left",
+            "Pepper to carry the two of us, so we took turns.",
         ]
     );
     // The extracted text itself is the same bytes in both releases.

@@ -2,6 +2,8 @@
 
 Independent Rust document processor (version 1.6.0) that turns plain text, HTML/XHTML, EPUB and PDF sources into a source-mapped reading book. It has no sibling runtime, SDK, database or path dependency.
 
+**About.** This is a personal, experimental project, built with substantial help from AI coding agents (Claude Code and Codex); commits made with Claude Code carry `Co-Authored-By` trailers. Where the docs mention "the owner", they mean the maintainer.
+
 ```mermaid
 flowchart LR
   In["Inline UTF-8 or granted content_artifact"] --> Cap["document.capture"]
@@ -28,7 +30,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --l
 
 ## Preparation rules by pinned adapter version
 
-| Adapter | Rule added | Effect on the 2,390-page omnibus PDF |
+| Adapter | Rule added | Effect on the owner's omnibus PDF (manual measurement) |
 |---|---|---|
 | 1.1.0 | Baseline; `reading.block_language.v1` unsupported | |
 | 1.2.0 | `--` / en-dash paragraphs are dialogue; hard wraps are not block breaks | |
@@ -36,6 +38,8 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --l
 | 1.4.0 | Page-edge headings are furniture only if repeated within two pages | 36 chapters (largest 79% of text) -> 201 (largest 3.5%) |
 | 1.5.0 | Same test for every line, same edge required | 674 lines read again, 430 rejoin their paragraph; 201 chapters kept |
 | 1.6.0 | PDF: a line at the left margin under one that reaches the right margin continues its paragraph (raw book `line_layout`) | 4,560 cut paragraphs rejoined (39,552 blocks -> 34,992); text bytes unchanged |
+
+The effects column was measured by hand on the owner's own copy of a ten-book omnibus PDF, a private, copyrighted book that is not in this repository; those numbers cannot be reproduced from it. The journal reports the PDF's length as 2,390 pages (1.3.0 to 1.5.0 entries) and as 2,381 pages (1.6.0 entry). The tests use only authored fixtures.
 
 Requests pinned to an earlier adapter keep that release's output byte for byte; `1.0.0` is not accepted.
 
