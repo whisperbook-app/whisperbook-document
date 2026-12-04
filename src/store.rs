@@ -6,7 +6,10 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -18,6 +21,7 @@ pub struct Store {
     grants: HashSet<ArtifactRef>,
     reads: std::sync::atomic::AtomicUsize,
     read_bytes: std::sync::atomic::AtomicUsize,
+    verified: Mutex<HashSet<ArtifactRef>>,
 }
 impl Store {
     pub fn new(path: impl AsRef<Path>, grants: &[ArtifactRef]) -> Self {
@@ -26,6 +30,7 @@ impl Store {
             grants: grants.iter().cloned().collect(),
             reads: std::sync::atomic::AtomicUsize::new(0),
             read_bytes: std::sync::atomic::AtomicUsize::new(0),
+            verified: Mutex::new(HashSet::new()),
         }
     }
     pub fn read(&self, r: &ArtifactRef) -> Result<Vec<u8>> {
@@ -49,12 +54,9 @@ impl Store {
         if fs::symlink_metadata(&objects)?.file_type().is_symlink() {
             return Err(Error::invalid("objects directory cannot be a symlink"));
         }
-        let path = self.root.join("objects").join(&r.sha256);
-        if !fs::symlink_metadata(&path)?.file_type().is_file() {
-            return Err(Error::invalid("artifact must be a regular file"));
-        }
+        let path = objects.join(&r.sha256);
         let mut bytes = Vec::new();
-        fs::File::open(path)?
+        open_regular_nofollow(&path)?
             .take((MAX_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_BYTES {
@@ -105,10 +107,21 @@ impl Store {
                 "JSON schema envelope mismatch",
             ));
         }
-        self.verify_dependencies(&v, 0)?;
+        let mut visited = HashSet::new();
+        visited.insert(r.clone());
+        self.verify_dependencies(&v, 0, &mut visited)?;
+        self.verified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(r.clone());
         Ok(serde_json::from_value(v)?)
     }
-    fn verify_dependencies(&self, v: &serde_json::Value, depth: usize) -> Result<()> {
+    fn verify_dependencies(
+        &self,
+        v: &serde_json::Value,
+        depth: usize,
+        visited: &mut HashSet<ArtifactRef>,
+    ) -> Result<()> {
         if depth > 64 {
             return Err(Error::limit("JSON nesting exceeds limit"));
         }
@@ -117,6 +130,15 @@ impl Store {
                 if m.contains_key("sha256") && m.contains_key("byte_length") =>
             {
                 let r: ArtifactRef = serde_json::from_value(v.clone())?;
+                if visited.contains(&r)
+                    || self
+                        .verified
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(&r)
+                {
+                    return Ok(());
+                }
                 let bytes = self.read(&r)?;
                 if r.media_type == "application/json" {
                     let child: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -129,17 +151,24 @@ impl Store {
                             "transitive JSON envelope or canonical bytes invalid",
                         ));
                     }
-                    self.verify_dependencies(&child, depth + 1)?;
+                    visited.insert(r.clone());
+                    self.verify_dependencies(&child, depth + 1, visited)?;
+                } else {
+                    visited.insert(r.clone());
                 }
+                self.verified
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(r);
             }
             serde_json::Value::Object(m) => {
                 for x in m.values() {
-                    self.verify_dependencies(x, depth + 1)?
+                    self.verify_dependencies(x, depth + 1, visited)?
                 }
             }
             serde_json::Value::Array(a) => {
                 for x in a {
-                    self.verify_dependencies(x, depth + 1)?
+                    self.verify_dependencies(x, depth + 1, visited)?
                 }
             }
             _ => {}
@@ -172,11 +201,15 @@ impl Store {
             return Err(Error::invalid("objects directory must be a directory"));
         }
         let dest = objects.join(&r.sha256);
-        if dest.exists() {
-            if !existing_matches(&dest, bytes)? {
-                return Err(Error::new("digest_collision", "existing digest differs"));
+        match fs::symlink_metadata(&dest) {
+            Ok(_) => {
+                if !existing_matches(&dest, bytes)? {
+                    return Err(Error::new("digest_collision", "existing digest differs"));
+                }
+                return Ok(r);
             }
-            return Ok(r);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         let tmp = objects.join(format!(
             ".tmp-{}-{}",
@@ -196,7 +229,7 @@ impl Store {
                 }
                 Err(e) => return Err(e.into()),
             };
-            fs::File::open(&objects)?.sync_all()?;
+            open_dir_nofollow(&objects)?.sync_all()?;
             Ok(())
         })();
         let _ = fs::remove_file(tmp);
@@ -299,17 +332,58 @@ fn commit_no_replace(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
-fn existing_matches(path: &Path, expected: &[u8]) -> Result<bool> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() {
-        return Err(Error::invalid("existing artifact must be regular file"));
+fn open_regular_nofollow(path: &Path) -> Result<fs::File> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(Error::invalid("artifact must be a regular file"));
     }
-    if metadata.len() != expected.len() as u64 {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Error::invalid("artifact must be a regular file");
+        }
+        Error::from(e)
+    })?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(Error::invalid("artifact must be a regular file"));
+    }
+    Ok(file)
+}
+
+fn open_dir_nofollow(path: &Path) -> Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Error::invalid("objects directory must be a directory");
+        }
+        Error::from(e)
+    })?;
+    if !file.metadata()?.file_type().is_dir() {
+        return Err(Error::invalid("objects directory must be a directory"));
+    }
+    Ok(file)
+}
+
+fn existing_matches(path: &Path, expected: &[u8]) -> Result<bool> {
+    let file = open_regular_nofollow(path)?;
+    if file.metadata()?.len() != expected.len() as u64 {
         return Ok(false);
     }
     let mut actual = Vec::new();
-    fs::File::open(path)?
-        .take(expected.len() as u64 + 1)
+    file.take(expected.len() as u64 + 1)
         .read_to_end(&mut actual)?;
     Ok(actual == expected)
 }

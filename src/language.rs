@@ -41,10 +41,12 @@ impl Lang {
         }
     }
     pub(crate) fn parse(code: &str) -> Option<Self> {
-        match code {
-            "en" => Some(Lang::En),
-            "fr" => Some(Lang::Fr),
-            _ => None,
+        if code.eq_ignore_ascii_case("en") {
+            Some(Lang::En)
+        } else if code.eq_ignore_ascii_case("fr") {
+            Some(Lang::Fr)
+        } else {
+            None
         }
     }
     fn other(self) -> Self {

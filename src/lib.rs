@@ -365,14 +365,15 @@ fn run(
         ));
     }
     let p = &r.execution_profile;
-    if p.adapter_id != "whisperbook-document"
+    if p.profile_id != "default"
+        || p.adapter_id != "whisperbook-document"
         || !ENTRY_VERSIONS.contains(&p.adapter_version.as_str())
         || !p.settings.is_empty()
         || !p.model_assets.is_empty()
     {
         return Err(Error::new(
             "unsupported_profile",
-            "profile adapter/version/settings/model assets unsupported",
+            "profile id/adapter/version/settings/model assets unsupported",
         ));
     }
     let honoured = entry_features(&r.operation_id, &p.adapter_version);
@@ -509,6 +510,25 @@ pub fn execute_json(input: &str, path: impl AsRef<Path>) -> Result<String> {
     }
     Ok(output)
 }
+fn into_ffi_cstring(result: std::thread::Result<Result<String>>) -> *mut std::ffi::c_char {
+    const PANIC_JSON: &std::ffi::CStr = c"{\"error\":{\"code\":\"unavailable\",\"message\":\"processor panic\",\"retryable\":false}}\n";
+    const NUL_JSON: &std::ffi::CStr = c"{\"error\":{\"code\":\"unavailable\",\"message\":\"response contains interior NUL\",\"retryable\":false}}\n";
+    let cstring = match result {
+        Ok(Ok(output)) => {
+            std::ffi::CString::new(output).unwrap_or_else(|_| std::ffi::CString::from(NUL_JSON))
+        }
+        Ok(Err(error)) => std::panic::catch_unwind(|| {
+            let output = format!(
+                "{}\n",
+                json!({"error":{"code":error.code,"message":error.message,"retryable":false}})
+            );
+            std::ffi::CString::new(output).unwrap_or_else(|_| std::ffi::CString::from(NUL_JSON))
+        })
+        .unwrap_or_else(|_| std::ffi::CString::from(PANIC_JSON)),
+        Err(_) => std::ffi::CString::from(PANIC_JSON),
+    };
+    cstring.into_raw()
+}
 /// C adapter. Both arguments must be valid, NUL-terminated UTF-8 strings.
 /// Returned memory belongs to this library and must be released with `wb_document_free`.
 /// # Safety
@@ -532,8 +552,7 @@ pub unsafe extern "C" fn wb_document_call(
             .map_err(|_| Error::invalid("invocation is not UTF-8"))?;
         execute_json(input, path)
     });
-    let output=match result{Ok(Ok(s))=>s,Ok(Err(e))=>format!("{}\n",json!({"error":{"code":e.code,"message":e.message,"retryable":false}})),Err(_)=>"{\"error\":{\"code\":\"internal_error\",\"message\":\"processor panic\",\"retryable\":false}}\n".into()};
-    std::ffi::CString::new(output).unwrap().into_raw()
+    into_ffi_cstring(result)
 }
 /// Optional synchronous host callbacks. Event bytes are borrowed without a trailing
 /// newline; only progress is delivered. Returning nonzero from cancellation stops
@@ -595,12 +614,7 @@ pub unsafe extern "C" fn wb_document_call_with_events(
         }
         Ok(output)
     });
-    let output = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => format!("{}\n",json!({"error":{"code":error.code,"message":error.message,"retryable":false}})),
-        Err(_) => "{\"error\":{\"code\":\"internal_error\",\"message\":\"processor panic\",\"retryable\":false}}\n".into(),
-    };
-    std::ffi::CString::new(output).unwrap().into_raw()
+    into_ffi_cstring(result)
 }
 /// Release exactly one pointer returned by either document C entry point.
 /// # Safety
@@ -610,5 +624,79 @@ pub unsafe extern "C" fn wb_document_free(ptr: *mut std::ffi::c_char) {
     if !ptr.is_null() {
         // SAFETY: caller promises this allocation originated from `into_raw` above.
         drop(unsafe { std::ffi::CString::from_raw(ptr) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Profile, Request};
+
+    #[test]
+    fn rejects_unknown_execution_profile_id() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_id in ["", "custom", "DEFAULT"] {
+            let invocation = Invocation {
+                execution_id: "e".into(),
+                attempt_id: "a".into(),
+                request: Request {
+                    operation_id: "document.capture".into(),
+                    operation_version: 1,
+                    payload: json!({
+                        "content_utf8": "Hello.",
+                        "media_type": "text/plain",
+                        "source_name": "fixture",
+                        "language": "en"
+                    }),
+                    input_artifacts: vec![],
+                    required_features: vec![],
+                    execution_profile: Profile {
+                        profile_id: bad_id.into(),
+                        adapter_id: "whisperbook-document".into(),
+                        adapter_version: CURRENT_ADAPTER_VERSION.into(),
+                        model_assets: vec![],
+                        settings: Default::default(),
+                    },
+                },
+            };
+            let events = execute(&invocation, dir.path());
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal.event_type, "failed", "profile_id={bad_id:?}");
+            assert_eq!(
+                terminal.error.as_ref().unwrap().code,
+                "unsupported",
+                "profile_id={bad_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ffi_response_maps_panic_and_interior_nul_to_unavailable_without_unwinding() {
+        let panic_err = std::panic::catch_unwind(|| -> Result<String> { panic!("boom") });
+        let ptr = into_ffi_cstring(panic_err);
+        assert!(!ptr.is_null());
+        // SAFETY: `into_ffi_cstring` returned a valid NUL-terminated library allocation.
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // SAFETY: releasing library allocation exactly once.
+        unsafe { wb_document_free(ptr) };
+        let parsed: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(parsed["error"]["code"], "unavailable");
+        assert_eq!(parsed["error"]["retryable"], false);
+
+        let ptr = into_ffi_cstring(Ok(Ok("bad\0output".into())));
+        assert!(!ptr.is_null());
+        // SAFETY: `into_ffi_cstring` returned a valid NUL-terminated library allocation.
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // SAFETY: releasing library allocation exactly once.
+        unsafe { wb_document_free(ptr) };
+        let parsed: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(parsed["error"]["code"], "unavailable");
+        assert_eq!(parsed["error"]["retryable"], false);
     }
 }

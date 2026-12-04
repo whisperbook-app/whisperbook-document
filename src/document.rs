@@ -178,7 +178,7 @@ pub fn capture(
     name: &str,
     language: &str,
 ) -> Result<Vec<ArtifactRef>> {
-    validate_language(language)?;
+    let language = normalize_language(language)?;
     if !matches!(
         media,
         "text/plain"
@@ -231,7 +231,7 @@ pub fn extract_book_with(
 ) -> Result<Vec<ArtifactRef>> {
     control.check()?;
     let source: SourceSnapshot = store.json(source_ref, "whisperbook.source_snapshot")?;
-    validate_language(&source.language)?;
+    let language = normalize_language(&source.language)?;
     if source.content.media_type != source.media_type {
         return Err(Error::invalid("snapshot media differs from content"));
     }
@@ -364,7 +364,7 @@ pub fn extract_book_with(
         source_text: source_text.clone(),
         source_units,
         blocks,
-        language: source.language,
+        language: language.into(),
         coverage,
         line_layout,
     };
@@ -404,7 +404,7 @@ fn validate_raw_with_control(
     }
     let snapshot: SourceSnapshot =
         store.json(&raw.source_snapshot, "whisperbook.source_snapshot")?;
-    if snapshot.language != raw.language {
+    if !snapshot.language.eq_ignore_ascii_case(&raw.language) {
         return Err(Error::invalid("raw language differs from snapshot"));
     }
     let bytes = store.read(&raw.source_text)?;
@@ -430,12 +430,12 @@ fn validate_raw_with_control(
             "raw line_layout must hold one of 0-3 or - per block",
         ));
     }
-    let mut unit_ids = HashSet::new();
+    let mut units: HashMap<&str, &SourceUnit> = HashMap::with_capacity(raw.source_units.len());
     let mut unit_end = 0;
     for u in &raw.source_units {
         control.check()?;
         u.range.slice(&text)?;
-        if !unit_ids.insert(u.source_id.as_str()) || u.range.start < unit_end {
+        if units.insert(u.source_id.as_str(), u).is_some() || u.range.start < unit_end {
             return Err(Error::invalid(
                 "invalid source unit identity or overlapping range",
             ));
@@ -445,10 +445,8 @@ fn validate_raw_with_control(
     for b in &raw.blocks {
         control.check()?;
         if let Some(id) = &b.source_id {
-            let unit = raw
-                .source_units
-                .iter()
-                .find(|u| &u.source_id == id)
+            let unit = units
+                .get(id.as_str())
                 .ok_or_else(|| Error::invalid("raw block source unit missing"))?;
             if b.source_range.start < unit.range.start || b.source_range.end > unit.range.end {
                 return Err(Error::invalid("raw block outside its source unit"));
@@ -617,10 +615,10 @@ pub fn prepare_with_control(
         nearby_running_lines,
         layout_lines,
     } = options;
-    validate_language(language)?;
+    let language = normalize_language(language)?;
     let raw: RawBook = store.json(raw_ref, "whisperbook.raw_book")?;
     let source = validate_raw_with_control(store, &raw, control)?;
-    if language != raw.language {
+    if !language.eq_ignore_ascii_case(&raw.language) {
         return Err(Error::invalid("prepare language differs from raw language"));
     }
     let paginated =
@@ -1068,14 +1066,20 @@ fn chapter_structure(blocks: &[ReadingBlock]) -> Vec<Chapter> {
     }
     chapters
 }
-pub fn validate_language(language: &str) -> Result<()> {
-    if !matches!(language, "en" | "fr") {
-        return Err(Error::new(
+fn normalize_language(language: &str) -> Result<&'static str> {
+    if language.eq_ignore_ascii_case("en") {
+        Ok("en")
+    } else if language.eq_ignore_ascii_case("fr") {
+        Ok("fr")
+    } else {
+        Err(Error::new(
             "unsupported_language",
             "supported languages are en and fr",
-        ));
+        ))
     }
-    Ok(())
+}
+pub fn validate_language(language: &str) -> Result<()> {
+    normalize_language(language).map(|_| ())
 }
 
 fn page_edges(source: &str, block: &RawBlock) -> (bool, bool) {

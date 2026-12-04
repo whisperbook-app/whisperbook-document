@@ -73,7 +73,7 @@ pub fn extract_with_control(bytes: &[u8], media: &str, control: &Control<'_>) ->
                 lines: Vec::new(),
             }])
         }
-        "application/epub+zip" => epub(bytes),
+        "application/epub+zip" => epub(bytes, control),
         "application/pdf" => pdf(bytes, control),
         _ => Err(Error::new(
             "unsupported_format",
@@ -646,7 +646,10 @@ fn walk_html(
     out.role = inherited.map(str::to_owned);
     Ok(())
 }
-fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
+const MAX_ZIP_MEMBER_BYTES: usize = 8 * 1024 * 1024;
+
+fn epub(bytes: &[u8], control: &Control<'_>) -> Result<Vec<Unit>> {
+    control.check()?;
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|_| Error::invalid("malformed EPUB ZIP"))?;
     if zip.len() > 4096 {
@@ -655,6 +658,7 @@ fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
     let mut names = HashSet::new();
     let mut total = 0u64;
     for i in 0..zip.len() {
+        control.check()?;
         let file = zip
             .by_index(i)
             .map_err(|_| Error::invalid("malformed ZIP entry"))?;
@@ -665,14 +669,15 @@ fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
         total = total
             .checked_add(file.size())
             .ok_or_else(|| Error::limit("ZIP expanded size overflow"))?;
-        if total > MAX_BYTES as u64 || file.size() > 8 * 1024 * 1024 {
+        if total > MAX_BYTES as u64 || file.size() > MAX_ZIP_MEMBER_BYTES as u64 {
             return Err(Error::limit("EPUB expanded size exceeds bounds"));
         }
         if file.size() > 1024 * 1024 && file.size() / file.compressed_size().max(1) > 200 {
             return Err(Error::limit("ZIP compression ratio exceeds 200"));
         }
     }
-    let container = zip_text(&mut zip, "META-INF/container.xml")?;
+    let mut decompressed_bytes = 0usize;
+    let container = zip_text(&mut zip, "META-INF/container.xml", &mut decompressed_bytes)?;
     let mut package = None;
     for (name, attrs) in xml_tags(&container)? {
         if name == "rootfile" {
@@ -682,7 +687,7 @@ fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
     }
     let package = package.ok_or_else(|| Error::invalid("EPUB container has no rootfile"))?;
     safe_path(&package)?;
-    let opf = zip_text(&mut zip, &package)?;
+    let opf = zip_text(&mut zip, &package, &mut decompressed_bytes)?;
     let mut manifest = HashMap::new();
     let mut spine = Vec::new();
     for (name, attrs) in xml_tags(&opf)? {
@@ -709,6 +714,7 @@ fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
     let mut units = Vec::new();
     let mut seen_spine = HashSet::new();
     for id in spine {
+        control.check()?;
         if !seen_spine.insert(id.clone()) {
             return Err(Error::invalid("duplicate EPUB spine id"));
         }
@@ -722,7 +728,7 @@ fn epub(bytes: &[u8]) -> Result<Vec<Unit>> {
             ));
         }
         let path = archive_href(base, href)?;
-        let source = zip_text(&mut zip, &path)?;
+        let source = zip_text(&mut zip, &path, &mut decompressed_bytes)?;
         let (text, roles) = html_blocks(&source)?;
         units.push(Unit {
             source_id: format!("spine:{}", id),
@@ -794,14 +800,26 @@ fn safe_path(path: &str) -> Result<()> {
     }
     Ok(())
 }
-fn zip_text(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, path: &str) -> Result<String> {
+fn zip_text(
+    zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    path: &str,
+    total_decompressed: &mut usize,
+) -> Result<String> {
     let f = zip
         .by_name(path)
         .map_err(|_| Error::invalid("missing EPUB ZIP member"))?;
+    let remaining = MAX_BYTES.saturating_sub(*total_decompressed);
+    let cap = remaining.min(MAX_ZIP_MEMBER_BYTES);
     let mut bytes = Vec::new();
-    f.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 8 * 1024 * 1024 {
+    f.take((cap + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ZIP_MEMBER_BYTES {
         return Err(Error::limit("ZIP member exceeds 8 MiB"));
+    }
+    *total_decompressed = total_decompressed
+        .checked_add(bytes.len())
+        .ok_or_else(|| Error::limit("EPUB expanded size exceeds bounds"))?;
+    if *total_decompressed > MAX_BYTES {
+        return Err(Error::limit("EPUB expanded size exceeds bounds"));
     }
     String::from_utf8(bytes).map_err(|_| Error::invalid("EPUB XML is not UTF-8"))
 }

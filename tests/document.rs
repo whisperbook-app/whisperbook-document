@@ -1088,3 +1088,171 @@ fn same_source_mismatch_is_unplaced_without_aborting_other_corrections() {
         assert_eq!(events.last().unwrap().event_type, "failed", "{events:?}");
     }
 }
+
+#[test]
+fn reconcile_memoizes_shared_dependency_verification_across_many_corrections() {
+    let mut f = Fixture::new();
+    let mut text = String::from("Alpha beta gamma.\n\n");
+    text.push_str(&"x".repeat(3 * 1024 * 1024));
+    let (snapshot, _, reading) = f.pipeline(&text, "en");
+    let list = (0..50)
+        .map(|i| quoted(&snapshot, &format!("c{i}"), &text, "Alpha", "", " beta"))
+        .collect();
+    // 50 * 3 MiB = 150 MiB > 128 MiB cumulative read budget without memoization.
+    let reconciled = f.reconcile(&reading, &batch(list), None);
+    assert_eq!(reconciled.placements.len(), 50);
+    assert!(reconciled.placements.iter().all(|p| p.status == "attached"));
+}
+
+#[test]
+fn epub_checks_cooperative_cancellation_per_spine_entry() {
+    let bytes = epub(&[
+        (
+            "META-INF/container.xml",
+            "<container><rootfiles><rootfile full-path=\"OPS/book.opf\"/></rootfiles></container>",
+        ),
+        (
+            "OPS/book.opf",
+            "<package><manifest><item id=\"a\" href=\"a.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"b\" href=\"b.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"a\"/><itemref idref=\"b\"/></spine></package>",
+        ),
+        ("OPS/a.xhtml", "<html><body><p>First.</p></body></html>"),
+        ("OPS/b.xhtml", "<html><body><p>Second.</p></body></html>"),
+    ]);
+    let checks = std::cell::Cell::new(0usize);
+    // Cancel after initial check + 4 entry header checks + 1st spine entry check -> before 2nd spine entry.
+    let cancelled = || {
+        let count = checks.get() + 1;
+        checks.set(count);
+        count >= 7
+    };
+    let control = whisperbook_document::control::Control {
+        cancelled: &cancelled,
+        progress: &|_| {},
+    };
+    let error =
+        extract::extract_with_control(&bytes, "application/epub+zip", &control).unwrap_err();
+    assert_eq!(error.code, "cancelled");
+}
+
+#[test]
+fn epub_enforces_actual_decompressed_byte_cap_despite_forged_zip_headers() {
+    // 5 spine entries * 7 MiB = 35 MiB actual decompressed (> 32 MiB MAX_BYTES),
+    // each below the 8 MiB per-member cap, with forged small uncompressed sizes.
+    let big = format!("<p>{}</p>", "a".repeat(7 * 1024 * 1024));
+    let mut bytes = epub(&[
+        (
+            "META-INF/container.xml",
+            "<container><rootfiles><rootfile full-path=\"OPS/book.opf\"/></rootfiles></container>",
+        ),
+        (
+            "OPS/book.opf",
+            "<package><manifest>\
+             <item id=\"s1\" href=\"s1.xhtml\" media-type=\"application/xhtml+xml\"/>\
+             <item id=\"s2\" href=\"s2.xhtml\" media-type=\"application/xhtml+xml\"/>\
+             <item id=\"s3\" href=\"s3.xhtml\" media-type=\"application/xhtml+xml\"/>\
+             <item id=\"s4\" href=\"s4.xhtml\" media-type=\"application/xhtml+xml\"/>\
+             <item id=\"s5\" href=\"s5.xhtml\" media-type=\"application/xhtml+xml\"/>\
+             </manifest><spine>\
+             <itemref idref=\"s1\"/><itemref idref=\"s2\"/><itemref idref=\"s3\"/>\
+             <itemref idref=\"s4\"/><itemref idref=\"s5\"/>\
+             </spine></package>",
+        ),
+        ("OPS/s1.xhtml", &big),
+        ("OPS/s2.xhtml", &big),
+        ("OPS/s3.xhtml", &big),
+        ("OPS/s4.xhtml", &big),
+        ("OPS/s5.xhtml", &big),
+    ]);
+    let forged = 100u32.to_le_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 4] == b"PK\x03\x04" && i + 26 <= bytes.len() {
+            bytes[i + 22..i + 26].copy_from_slice(&forged);
+        } else if &bytes[i..i + 4] == b"PK\x01\x02" && i + 28 <= bytes.len() {
+            bytes[i + 24..i + 28].copy_from_slice(&forged);
+        }
+        i += 1;
+    }
+    let error = extract::extract(&bytes, "application/epub+zip").unwrap_err();
+    assert_eq!(error.code, "resource_exhausted");
+}
+
+#[cfg(unix)]
+#[test]
+fn store_rejects_symlink_objects_on_read_and_write() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let objects = f.dir.path().join("objects");
+    std::fs::create_dir_all(&objects).unwrap();
+
+    // Symlink pointing to an existing regular file outside objects/.
+    let payload = b"outside target";
+    let target = f.dir.path().join("outside.txt");
+    std::fs::write(&target, payload).unwrap();
+    let sha = whisperbook_document::store::digest(payload);
+    let link_path = objects.join(&sha);
+    symlink(&target, &link_path).unwrap();
+    let reference = ArtifactRef {
+        schema_id: "whisperbook.source_bytes".into(),
+        schema_version: 1,
+        sha256: sha,
+        media_type: "text/plain".into(),
+        byte_length: payload.len() as u64,
+    };
+    let store = Store::new(f.dir.path(), std::slice::from_ref(&reference));
+    assert_eq!(store.read(&reference).unwrap_err().code, "invalid_input");
+    assert_eq!(
+        store
+            .write("whisperbook.source_bytes", "text/plain", payload)
+            .unwrap_err()
+            .code,
+        "invalid_input"
+    );
+
+    // Dangling symlink at destination path.
+    let dangling_payload = b"dangling target";
+    let dangling_sha = whisperbook_document::store::digest(dangling_payload);
+    symlink(
+        f.dir.path().join("missing.txt"),
+        objects.join(&dangling_sha),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .write("whisperbook.source_bytes", "text/plain", dangling_payload)
+            .unwrap_err()
+            .code,
+        "invalid_input"
+    );
+}
+
+#[test]
+fn language_validation_is_ascii_case_insensitive_and_normalizes() {
+    let mut f = Fixture::new();
+    let (snapshot_ref, raw_ref, reading_ref) = f.pipeline("Hello world.", "EN");
+    let snapshot: SourceSnapshot = f.value(&snapshot_ref);
+    let raw: RawBook = f.value(&raw_ref);
+    let reading: ReadingBook = f.value(&reading_ref);
+    assert_eq!(snapshot.language, "en");
+    assert_eq!(raw.language, "en");
+    assert_eq!(reading.language, "en");
+
+    // Prepare accepts mixed-case language with block_language enabled too.
+    let reading_v2 = prepare_with(
+        &f.store(),
+        &raw_ref,
+        "En",
+        PrepareOptions {
+            block_language: true,
+            ..PrepareOptions::default()
+        },
+    )
+    .unwrap();
+    f.refs.push(reading_v2.clone());
+    let book: ReadingBook = f.value(&reading_v2);
+    assert_eq!(book.language, "en");
+
+    assert!(validate_language("FR").is_ok());
+    assert!(validate_language("Fr").is_ok());
+    assert_eq!(validate_language("DE").unwrap_err().code, "unsupported");
+}

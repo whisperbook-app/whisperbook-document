@@ -23,5 +23,5 @@ tempfile = "3"
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
-[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
