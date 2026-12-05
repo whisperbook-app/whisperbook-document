@@ -45,7 +45,8 @@ def check_reading_invariants(book, ref):
 binary = str(Path(__file__).resolve().parents[1] / "target/release/whisperbook-document")
 described = json.loads(subprocess.check_output([binary, "describe"]))
 check("capabilities.schema.json", described)
-assert described["wire_version"] == "2.0.0"
+assert described["wire_version"] == "2.1.0"
+assert described["adapter_version"] == "2.1.0"
 adapter_version = described["adapter_version"]
 refs = []
 with tempfile.TemporaryDirectory() as store:

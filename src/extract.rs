@@ -11,7 +11,7 @@ use quick_xml::{Reader, events::Event};
 use scraper::{Html, Selector};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     io::{Cursor, Read},
     path::{Component, Path},
     rc::Rc,
@@ -50,6 +50,9 @@ pub struct ExtractedCover {
 pub struct TocEntry {
     pub source_id: String,
     pub title: String,
+    /// Optional UTF-8 byte offset within the unit's extracted text (e.g. EPUB `#fragment` anchor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_offset: Option<u64>,
 }
 
 /// Complete result of extracting one source document.
@@ -447,40 +450,82 @@ fn extract_pdf_metadata_and_outlines(
     if let Ok(catalog) = doc.catalog()
         && let Ok(outlines_obj) = catalog.get(b"Outlines")
         && let Ok(outlines_dict) = deref_dict(&doc, outlines_obj)
-        && let Ok(mut curr_obj) = outlines_dict.get(b"First").cloned()
+        && let Ok(first_obj) = outlines_dict.get(b"First").cloned()
     {
         let mut visited_ids = HashSet::new();
-        let mut steps = 0usize;
-        while steps < 512 {
-            steps += 1;
-            if let Ok(oid) = curr_obj.as_reference()
-                && !visited_ids.insert(oid)
-            {
-                break;
-            }
-            let Ok(item) = deref_dict(&doc, &curr_obj) else {
-                break;
-            };
-            if let Ok(title_obj) = item.get(b"Title")
-                && let Some(item_title) =
-                    pdf_string(&doc, title_obj).and_then(|s| sanitize_metadata_field(&s))
-                && let Some(page_num) =
-                    resolve_outline_page(&doc, item, &page_id_to_num, &named_dests)
-                && seen_pages.insert(page_num)
-            {
-                toc.push(TocEntry {
-                    source_id: format!("page-{page_num}"),
-                    title: item_title,
-                });
-            }
-            match item.get(b"Next") {
-                Ok(next) => curr_obj = next.clone(),
-                Err(_) => break,
-            }
-        }
+        let mut budget = 4096usize;
+        walk_pdf_outline_level(
+            &doc,
+            first_obj,
+            0,
+            &page_id_to_num,
+            &named_dests,
+            &mut visited_ids,
+            &mut seen_pages,
+            &mut toc,
+            &mut budget,
+        );
     }
 
     (title, author, toc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_pdf_outline_level(
+    doc: &lopdf::Document,
+    mut curr_obj: lopdf::Object,
+    depth: usize,
+    page_id_to_num: &HashMap<lopdf::ObjectId, u32>,
+    named_dests: &HashMap<Vec<u8>, lopdf::Object>,
+    visited_ids: &mut HashSet<lopdf::ObjectId>,
+    seen_pages: &mut HashSet<u32>,
+    toc: &mut Vec<TocEntry>,
+    budget: &mut usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    while *budget > 0 {
+        *budget -= 1;
+        if let Ok(oid) = curr_obj.as_reference()
+            && !visited_ids.insert(oid)
+        {
+            break;
+        }
+        let Ok(item) = deref_dict(doc, &curr_obj) else {
+            break;
+        };
+        if let Ok(title_obj) = item.get(b"Title")
+            && let Some(item_title) =
+                pdf_string(doc, title_obj).and_then(|s| sanitize_metadata_field(&s))
+            && let Some(page_num) = resolve_outline_page(doc, item, page_id_to_num, named_dests)
+            && seen_pages.insert(page_num)
+        {
+            toc.push(TocEntry {
+                source_id: format!("page-{page_num}"),
+                title: item_title,
+                byte_offset: None,
+            });
+        }
+        // Always descend into nested child outlines (omnibus books / part -> chapter trees).
+        if let Ok(child_first) = item.get(b"First").cloned() {
+            walk_pdf_outline_level(
+                doc,
+                child_first,
+                depth + 1,
+                page_id_to_num,
+                named_dests,
+                visited_ids,
+                seen_pages,
+                toc,
+                budget,
+            );
+        }
+        match item.get(b"Next") {
+            Ok(next) => curr_obj = next.clone(),
+            Err(_) => break,
+        }
+    }
 }
 
 fn deref_dict<'a>(
@@ -533,6 +578,7 @@ fn collect_pdf_named_dests(doc: &lopdf::Document) -> HashMap<Vec<u8>, lopdf::Obj
     let Ok(catalog) = doc.catalog() else {
         return map;
     };
+    // PDF 1.1: direct `/Dests` dictionary on catalog.
     if let Ok(dests_obj) = catalog.get(b"Dests")
         && let Ok(dests_dict) = deref_dict(doc, dests_obj)
     {
@@ -540,7 +586,72 @@ fn collect_pdf_named_dests(doc: &lopdf::Document) -> HashMap<Vec<u8>, lopdf::Obj
             map.insert(k.clone(), v.clone());
         }
     }
+    // PDF 1.2+: `/Names` -> `/Dests` name tree (`/Kids` and `/Names`).
+    if let Ok(names_obj) = catalog.get(b"Names")
+        && let Ok(names_dict) = deref_dict(doc, names_obj)
+        && let Ok(dests_tree) = names_dict.get(b"Dests")
+    {
+        let mut visited = HashSet::new();
+        let mut budget = 8192usize;
+        collect_pdf_name_tree(doc, dests_tree, 0, &mut map, &mut visited, &mut budget);
+    }
     map
+}
+
+fn collect_pdf_name_tree(
+    doc: &lopdf::Document,
+    node_obj: &lopdf::Object,
+    depth: usize,
+    out: &mut HashMap<Vec<u8>, lopdf::Object>,
+    visited: &mut HashSet<lopdf::ObjectId>,
+    budget: &mut usize,
+) {
+    if depth > 64 || *budget == 0 {
+        return;
+    }
+    if let Ok(oid) = node_obj.as_reference()
+        && !visited.insert(oid)
+    {
+        return;
+    }
+    let Ok(node) = deref_dict(doc, node_obj) else {
+        return;
+    };
+    if let Ok(names_val) = node.get(b"Names") {
+        let resolved = match names_val {
+            lopdf::Object::Reference(id) => doc.get_object(*id).ok(),
+            other => Some(other),
+        };
+        if let Some(lopdf::Object::Array(arr)) = resolved {
+            for pair in arr.chunks_exact(2) {
+                if *budget == 0 {
+                    return;
+                }
+                *budget -= 1;
+                let key = match &pair[0] {
+                    lopdf::Object::Reference(id) => doc.get_object(*id).ok(),
+                    other => Some(other),
+                };
+                if let Some(k) = key.and_then(|o| o.as_str().ok()) {
+                    out.entry(k.to_vec()).or_insert_with(|| pair[1].clone());
+                }
+            }
+        }
+    }
+    if let Ok(kids_val) = node.get(b"Kids") {
+        let resolved = match kids_val {
+            lopdf::Object::Reference(id) => doc.get_object(*id).ok(),
+            other => Some(other),
+        };
+        if let Some(lopdf::Object::Array(kids)) = resolved {
+            for kid in kids {
+                if *budget == 0 {
+                    return;
+                }
+                collect_pdf_name_tree(doc, kid, depth + 1, out, visited, budget);
+            }
+        }
+    }
 }
 
 fn resolve_outline_page(
@@ -927,12 +1038,13 @@ struct HtmlParsed {
     text: String,
     roles: RoleSpans,
     style_ranges: Vec<StyleRange>,
+    anchors: HashMap<String, usize>,
     title: Option<String>,
     author: Option<String>,
 }
 
 fn html_blocks(input: &str) -> Result<HtmlParsed> {
-    let parsed = html_blocks_allow_empty(input)?;
+    let parsed = html_blocks_allow_empty(input, false)?;
     if parsed.text.trim().is_empty() {
         return Err(WireError::unsupported(
             "HTML has no readable text; scripts and images are not extracted",
@@ -941,7 +1053,7 @@ fn html_blocks(input: &str) -> Result<HtmlParsed> {
     Ok(parsed)
 }
 
-fn html_blocks_allow_empty(input: &str) -> Result<HtmlParsed> {
+fn html_blocks_allow_empty(input: &str, epub_spine: bool) -> Result<HtmlParsed> {
     let doc = Html::parse_document(input);
     let title_sel = Selector::parse("head > title").unwrap();
     let title = doc
@@ -955,23 +1067,56 @@ fn html_blocks_allow_empty(input: &str) -> Result<HtmlParsed> {
         .and_then(|e| e.value().attr("content"))
         .and_then(sanitize_metadata_field);
 
-    let content = Selector::parse("article, main, [role=main]").unwrap();
     let fallback = Selector::parse("body").unwrap();
-    let root = doc
-        .select(&content)
-        .max_by_key(|e| e.text().map(str::len).sum::<usize>())
-        .or_else(|| doc.select(&fallback).next())
-        .unwrap_or_else(|| doc.root_element());
+    let root = if epub_spine {
+        // EPUB spine files hold book chapters directly under <body>; never drop sibling
+        // <article> chapters inside a multi-chapter spine file.
+        doc.select(&fallback)
+            .next()
+            .unwrap_or_else(|| doc.root_element())
+    } else {
+        let main_sel = Selector::parse("main, [role=main]").unwrap();
+        let article_sel = Selector::parse("article").unwrap();
+        let main_root = doc
+            .select(&main_sel)
+            .max_by_key(|e| e.text().map(str::len).sum::<usize>());
+        let articles: Vec<_> = doc.select(&article_sel).collect();
+        main_root
+            .or_else(|| (articles.len() == 1).then(|| articles[0]))
+            .or_else(|| doc.select(&fallback).next())
+            .unwrap_or_else(|| doc.root_element())
+    };
     let mut output = HtmlOutput::default();
-    walk_html(root, None, 0, &mut output)?;
+    walk_html(root, HtmlScope::None, 0, &mut output)?;
     output.flush();
     Ok(HtmlParsed {
         text: output.text,
         roles: output.roles,
         style_ranges: coalesce_styles(output.style_ranges),
+        anchors: output.anchors,
         title,
         author,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlScope {
+    None,
+    Note,
+    Header,
+    Furniture,
+    Heading,
+}
+
+impl HtmlScope {
+    fn as_role(self) -> Option<&'static str> {
+        match self {
+            HtmlScope::None => None,
+            HtmlScope::Note => Some("note"),
+            HtmlScope::Header | HtmlScope::Furniture => Some("furniture"),
+            HtmlScope::Heading => Some("heading"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -991,6 +1136,8 @@ struct HtmlOutput {
     pending_styles: Vec<StyleRange>,
     active_styles: Vec<OpenStyle>,
     style_ranges: Vec<StyleRange>,
+    pending_anchors: Vec<(String, usize)>,
+    anchors: HashMap<String, usize>,
 }
 
 impl HtmlOutput {
@@ -1078,6 +1225,11 @@ impl HtmlOutput {
             self.text.push_str("\n\n");
         }
         let block_start = self.text.len();
+        for (anchor_id, inline_off) in self.pending_anchors.drain(..) {
+            self.anchors
+                .entry(anchor_id)
+                .or_insert(block_start + inline_off);
+        }
         self.text.push_str(&self.pending);
         let block_end = self.text.len();
         self.pending.clear();
@@ -1119,7 +1271,7 @@ fn style_rank(style: TextStyle) -> u8 {
 
 fn walk_html(
     el: scraper::ElementRef<'_>,
-    inherited: Option<&str>,
+    inherited: HtmlScope,
     depth: usize,
     out: &mut HtmlOutput,
 ) -> Result<()> {
@@ -1140,28 +1292,34 @@ fn walk_html(
         .split_whitespace()
         .collect::<Vec<_>>();
     let aria = el.value().attr("role").unwrap_or("");
-    let role = if inherited == Some("furniture") {
-        inherited
-    } else if kinds
-        .iter()
-        .any(|k| matches!(*k, "footnote" | "endnote" | "rearnote"))
-        || matches!(aria, "doc-footnote" | "doc-endnote")
-    {
-        Some("note")
-    } else if kinds.iter().any(|k| {
+    let is_heading_tag = matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+    let is_hard_furniture = kinds.iter().any(|k| {
         matches!(
             *k,
             "frontmatter" | "toc" | "titlepage" | "copyright-page" | "pagebreak"
         )
     }) || matches!(aria, "doc-toc" | "doc-pagebreak")
-        || matches!(name, "nav" | "header" | "footer" | "table" | "aside")
+        || matches!(name, "nav" | "footer" | "table" | "aside");
+    let scope = if inherited == HtmlScope::Furniture {
+        HtmlScope::Furniture
+    } else if kinds
+        .iter()
+        .any(|k| matches!(*k, "footnote" | "endnote" | "rearnote"))
+        || matches!(aria, "doc-footnote" | "doc-endnote")
     {
-        Some("furniture")
-    } else if matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
-        Some("heading")
+        HtmlScope::Note
+    } else if is_hard_furniture {
+        HtmlScope::Furniture
+    } else if is_heading_tag {
+        // Headings inside <header> (standard EPUB 3 / HTML5 chapter headers) remain headings,
+        // while headings inside frontmatter/toc/nav/footer/aside stay furniture above.
+        HtmlScope::Heading
+    } else if name == "header" {
+        HtmlScope::Header
     } else {
         inherited
     };
+    let role = scope.as_role();
     let inline_style = match name {
         "em" | "i" | "cite" => Some(TextStyle::Italic),
         "strong" | "b" => Some(TextStyle::Bold),
@@ -1193,6 +1351,18 @@ fn walk_html(
     if block || changed {
         out.flush();
     }
+    if let Some(id) = el.value().attr("id").filter(|s| !s.is_empty())
+        && !out.anchors.contains_key(id)
+    {
+        out.pending_anchors.push((id.to_owned(), out.pending.len()));
+    }
+    if name == "a"
+        && let Some(anchor_name) = el.value().attr("name").filter(|s| !s.is_empty())
+        && !out.anchors.contains_key(anchor_name)
+    {
+        out.pending_anchors
+            .push((anchor_name.to_owned(), out.pending.len()));
+    }
     out.role = role.map(str::to_owned);
     if let Some(st) = inline_style {
         out.open_style(st);
@@ -1207,7 +1377,7 @@ fn walk_html(
         if let Some(text) = child.value().as_text() {
             out.push_text(text);
         } else if let Some(child) = scraper::ElementRef::wrap(child) {
-            walk_html(child, role, depth + 1, out)?;
+            walk_html(child, scope, depth + 1, out)?;
         }
         if out.text.len() + out.pending.len() > MAX_TEXT_BYTES {
             return Err(WireError::resource_exhausted("HTML output exceeds limit"));
@@ -1219,7 +1389,7 @@ fn walk_html(
     if block || changed {
         out.flush();
     }
-    out.role = inherited.map(str::to_owned);
+    out.role = inherited.as_role().map(str::to_owned);
     Ok(())
 }
 
@@ -1328,8 +1498,8 @@ fn epub(bytes: &[u8], cancel: &CancellationToken) -> Result<ExtractedDocument> {
     // Extract optional cover image (does not count toward text budget, bounded by MAX_COVER_BYTES).
     let cover = extract_epub_cover(&mut zip, base, &manifest, cover_meta_id.as_deref());
 
-    // Extract optional TOC titles keyed by archive path (EPUB 3 nav preferred, else EPUB 2 NCX).
-    let toc_by_path = extract_epub_toc(
+    // Extract optional ordered TOC entries preserving `#fragment` anchors (EPUB 3 nav preferred, else EPUB 2 NCX).
+    let toc_items = extract_epub_toc(
         &mut zip,
         base,
         &manifest,
@@ -1337,6 +1507,13 @@ fn epub(bytes: &[u8], cancel: &CancellationToken) -> Result<ExtractedDocument> {
         &mut decompressed_text_bytes,
         &mut observations,
     );
+    let mut toc_by_path: HashMap<&str, Vec<&EpubTocItem>> = HashMap::new();
+    for item in &toc_items {
+        toc_by_path
+            .entry(item.path.as_str())
+            .or_default()
+            .push(item);
+    }
 
     let mut units = Vec::new();
     let mut toc = Vec::new();
@@ -1362,7 +1539,7 @@ fn epub(bytes: &[u8], cancel: &CancellationToken) -> Result<ExtractedDocument> {
             &mut decompressed_text_bytes,
             &mut observations,
         )?;
-        let parsed = html_blocks_allow_empty(&source)?;
+        let parsed = html_blocks_allow_empty(&source, true)?;
         if parsed.text.trim().is_empty() {
             observations.push(QualityObservation {
                 code: "epub_empty_spine_item".into(),
@@ -1372,11 +1549,26 @@ fn epub(bytes: &[u8], cancel: &CancellationToken) -> Result<ExtractedDocument> {
             continue;
         }
         let source_id = format!("spine:{id}");
-        if let Some(toc_title) = toc_by_path.get(&path) {
-            toc.push(TocEntry {
-                source_id: source_id.clone(),
-                title: toc_title.clone(),
-            });
+        if let Some(entries) = toc_by_path.get(path.as_str()) {
+            let mut seen_offsets: HashSet<u64> = HashSet::new();
+            for entry in entries {
+                let resolved_offset = match entry.fragment.as_deref() {
+                    Some(frag) => match parsed.anchors.get(frag) {
+                        Some(&off) => Some(off as u64),
+                        None if seen_offsets.is_empty() => None,
+                        None => continue,
+                    },
+                    None => None,
+                };
+                let dedup_key = resolved_offset.unwrap_or(0);
+                if seen_offsets.insert(dedup_key) {
+                    toc.push(TocEntry {
+                        source_id: source_id.clone(),
+                        title: entry.title.clone(),
+                        byte_offset: resolved_offset.filter(|&off| off > 0),
+                    });
+                }
+            }
         }
         units.push(Unit {
             source_id,
@@ -1531,6 +1723,13 @@ fn extract_epub_cover(
     })
 }
 
+#[derive(Debug, Clone)]
+struct EpubTocItem {
+    path: String,
+    fragment: Option<String>,
+    title: String,
+}
+
 fn extract_epub_toc(
     zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
     base: &Path,
@@ -1538,7 +1737,7 @@ fn extract_epub_toc(
     spine_toc_id: Option<&str>,
     total_decompressed: &mut usize,
     observations: &mut Vec<QualityObservation>,
-) -> BTreeMap<String, String> {
+) -> Vec<EpubTocItem> {
     // 1. Prefer EPUB 3 navigation document (`properties="nav"`).
     if let Some(nav_item) = manifest
         .values()
@@ -1547,9 +1746,9 @@ fn extract_epub_toc(
         && let Ok(nav_html) = zip_text(zip, &nav_path, total_decompressed, observations)
     {
         let nav_base = Path::new(&nav_path).parent().unwrap_or(Path::new(""));
-        let map = parse_epub3_nav(&nav_html, nav_base);
-        if !map.is_empty() {
-            return map;
+        let items = parse_epub3_nav(&nav_html, nav_base);
+        if !items.is_empty() {
+            return items;
         }
     }
 
@@ -1567,92 +1766,188 @@ fn extract_epub_toc(
         return parse_epub2_ncx(&ncx_xml, ncx_base);
     }
 
-    BTreeMap::new()
+    Vec::new()
 }
 
-fn parse_epub3_nav(html: &str, nav_base: &Path) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+fn parse_epub3_nav(html: &str, nav_base: &Path) -> Vec<EpubTocItem> {
     let doc = Html::parse_document(html);
-    let nav_sel = Selector::parse("nav a[href]").unwrap();
-    for a in doc.select(&nav_sel) {
+    let nav_sel = Selector::parse("nav").unwrap();
+    let link_sel = Selector::parse("a[href]").unwrap();
+
+    // Prioritize `<nav epub:type="... toc ...">` or `<nav role="doc-toc">` over landmarks/page-list.
+    let navs: Vec<_> = doc.select(&nav_sel).collect();
+    let target_nav = navs
+        .iter()
+        .copied()
+        .find(|nav| {
+            nav.value()
+                .attr("epub:type")
+                .is_some_and(|t| t.split_whitespace().any(|tok| tok == "toc"))
+                || nav.value().attr("role") == Some("doc-toc")
+        })
+        .or_else(|| navs.first().copied());
+
+    let Some(nav) = target_nav else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
+    for a in nav.select(&link_sel) {
         if let Some(href) = a.value().attr("href")
-            && let Ok(resolved) = archive_href(nav_base, href)
-            && let Some(label) = sanitize_metadata_field(&a.text().collect::<String>())
+            && let Ok((path, fragment)) = archive_href_with_fragment(nav_base, href)
+            && let Some(title) = sanitize_metadata_field(&a.text().collect::<String>())
+            && seen.insert((path.clone(), fragment.clone()))
         {
-            map.entry(resolved).or_insert(label);
+            out.push(EpubTocItem {
+                path,
+                fragment,
+                title,
+            });
         }
     }
-    map
+    out
 }
 
-fn parse_epub2_ncx(xml: &str, ncx_base: &Path) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+#[derive(Default)]
+struct NcxFrame {
+    in_nav_label: bool,
+    in_text: bool,
+    text_buf: String,
+    label: Option<String>,
+}
+
+fn parse_epub2_ncx(xml: &str, ncx_base: &Path) -> Vec<EpubTocItem> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
     let mut reader = Reader::from_str(xml);
-    let mut in_text = false;
-    let mut current_label = String::new();
-    let mut last_label: Option<String> = None;
+    let mut in_nav_map = false;
+    let mut stack: Vec<NcxFrame> = Vec::new();
+
+    let emit_content = |attrs: quick_xml::events::attributes::Attributes<'_>,
+                        decoder: quick_xml::Decoder,
+                        stack: &mut [NcxFrame],
+                        out: &mut Vec<EpubTocItem>,
+                        seen: &mut HashSet<(String, Option<String>)>| {
+        let Some(frame) = stack.last_mut() else {
+            return;
+        };
+        let Some(title) = frame.label.take() else {
+            return;
+        };
+        for a in attrs.flatten() {
+            if a.key.as_ref() == b"src"
+                && let Ok(src) = a.decode_and_unescape_value(decoder)
+                && let Ok((path, fragment)) = archive_href_with_fragment(ncx_base, &src)
+                && seen.insert((path.clone(), fragment.clone()))
+            {
+                out.push(EpubTocItem {
+                    path,
+                    fragment,
+                    title: title.clone(),
+                });
+            }
+        }
+    };
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if local == "navPoint" {
-                    last_label = None;
-                } else if local == "text" {
-                    in_text = true;
-                    current_label.clear();
-                } else if local == "content"
-                    && let Some(label) = last_label.take()
-                {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"src"
-                            && let Ok(src) = a.decode_and_unescape_value(reader.decoder())
-                            && let Ok(resolved) = archive_href(ncx_base, &src)
-                        {
-                            map.entry(resolved).or_insert_with(|| label.clone());
+                if local == "navMap" {
+                    in_nav_map = true;
+                } else if in_nav_map {
+                    match local.as_str() {
+                        "navPoint" => stack.push(NcxFrame::default()),
+                        "navLabel" => {
+                            if let Some(frame) = stack.last_mut() {
+                                frame.in_nav_label = true;
+                            }
                         }
+                        "text" => {
+                            if let Some(frame) = stack.last_mut()
+                                && frame.in_nav_label
+                            {
+                                frame.in_text = true;
+                                frame.text_buf.clear();
+                            }
+                        }
+                        "content" => emit_content(
+                            e.attributes(),
+                            reader.decoder(),
+                            &mut stack,
+                            &mut out,
+                            &mut seen,
+                        ),
+                        _ => {}
                     }
                 }
             }
-            Ok(Event::Empty(e)) => {
+            Ok(Event::Empty(e)) if in_nav_map => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if local == "content"
-                    && let Some(label) = last_label.take()
-                {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"src"
-                            && let Ok(src) = a.decode_and_unescape_value(reader.decoder())
-                            && let Ok(resolved) = archive_href(ncx_base, &src)
-                        {
-                            map.entry(resolved).or_insert_with(|| label.clone());
-                        }
-                    }
+                if local == "content" {
+                    emit_content(
+                        e.attributes(),
+                        reader.decoder(),
+                        &mut stack,
+                        &mut out,
+                        &mut seen,
+                    );
                 }
             }
-            Ok(Event::Text(t)) if in_text => {
-                if let Ok(text) = t.decode() {
-                    current_label.push_str(&text);
+            Ok(Event::Text(t)) if in_nav_map => {
+                if let Some(frame) = stack.last_mut()
+                    && frame.in_text
+                    && let Ok(text) = t.decode()
+                {
+                    frame.text_buf.push_str(&text);
+                }
+            }
+            Ok(Event::CData(t)) if in_nav_map => {
+                if let Some(frame) = stack.last_mut()
+                    && frame.in_text
+                    && let Ok(text) = std::str::from_utf8(t.as_ref())
+                {
+                    frame.text_buf.push_str(text);
                 }
             }
             Ok(Event::End(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                if local == "text" && in_text {
-                    in_text = false;
-                    last_label = sanitize_metadata_field(&current_label);
+                if local == "navMap" {
+                    in_nav_map = false;
+                    stack.clear();
+                } else if in_nav_map {
+                    match local.as_str() {
+                        "text" => {
+                            if let Some(frame) = stack.last_mut()
+                                && frame.in_text
+                            {
+                                frame.in_text = false;
+                                frame.label = sanitize_metadata_field(&frame.text_buf);
+                            }
+                        }
+                        "navLabel" => {
+                            if let Some(frame) = stack.last_mut() {
+                                frame.in_nav_label = false;
+                                frame.in_text = false;
+                            }
+                        }
+                        "navPoint" => {
+                            stack.pop();
+                        }
+                        _ => {}
+                    }
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
     }
-    map
+    out
 }
 
-/// Resolve an EPUB URI against its package directory, never the host filesystem.
-fn archive_href(base: &Path, href: &str) -> Result<String> {
-    let href = href.split('#').next().unwrap_or(href);
-    let mut decoded = Vec::new();
-    let bytes = href.as_bytes();
+fn percent_decode(raw: &str) -> Result<String> {
+    let mut decoded = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
@@ -1671,8 +1966,16 @@ fn archive_href(base: &Path, href: &str) -> Result<String> {
             i += 1;
         }
     }
-    let decoded = String::from_utf8(decoded)
-        .map_err(|_| WireError::invalid_input("EPUB URI is not UTF-8"))?;
+    String::from_utf8(decoded).map_err(|_| WireError::invalid_input("EPUB URI is not UTF-8"))
+}
+
+/// Resolve an EPUB URI against its package directory while preserving optional `#fragment`.
+fn archive_href_with_fragment(base: &Path, href: &str) -> Result<(String, Option<String>)> {
+    let (path_part, frag_part) = match href.split_once('#') {
+        Some((p, f)) => (p, (!f.is_empty()).then_some(f)),
+        None => (href, None),
+    };
+    let decoded = percent_decode(path_part)?;
     if decoded.starts_with('/') || decoded.contains([':', '\\', '\0', '?']) {
         return Err(WireError::invalid_input("external or unsafe EPUB URI"));
     }
@@ -1693,7 +1996,13 @@ fn archive_href(base: &Path, href: &str) -> Result<String> {
     }
     let path = parts.join("/");
     safe_path(&path)?;
-    Ok(path)
+    let fragment = frag_part.map(|f| percent_decode(f).unwrap_or_else(|_| f.to_owned()));
+    Ok((path, fragment))
+}
+
+/// Resolve an EPUB URI against its package directory, never the host filesystem.
+fn archive_href(base: &Path, href: &str) -> Result<String> {
+    archive_href_with_fragment(base, href).map(|(path, _)| path)
 }
 
 fn safe_path(path: &str) -> Result<()> {

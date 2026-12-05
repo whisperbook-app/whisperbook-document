@@ -601,26 +601,131 @@ pub(crate) fn validate_raw_with_cancel(
 /// A repeated page-edge line comes back within this many pages when it is a running header.
 const RUNNING_HEADER_PAGES: usize = 2;
 
-/// Detect heading-form lines (case-insensitive chapters, parts, prologue/epilogue, markdown `# `).
+/// Detect heading-form lines (case-insensitive chapters, books, parts, acts, sections,
+/// prologue/epilogue/interlude, standalone uppercase Roman numerals, and markdown `#`/`##`/`###`).
 fn heading_form(trimmed: &str) -> bool {
-    if trimmed.starts_with("# ") || trimmed.starts_with("## ") {
+    if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
         return true;
     }
     if trimmed.chars().count() > 120 || trimmed.ends_with([',', ';']) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("chapter ")
-        || lower.starts_with("chapitre ")
-        || lower.starts_with("part ")
-        || lower.starts_with("partie ")
-    {
+    // Normalize non-breaking / Unicode whitespace (common in French/Calibre EPUBs) to ASCII spaces.
+    let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return false;
+    }
+    let lower = normalized.to_lowercase();
+    const NUMBERED_PREFIXES: &[&str] = &[
+        "chapter ",
+        "chapitre ",
+        "part ",
+        "partie ",
+        "book ",
+        "livre ",
+        "act ",
+        "acte ",
+        "volume ",
+        "tome ",
+        "section ",
+        "canto ",
+        "chant ",
+    ];
+    if NUMBERED_PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return true;
     }
-    matches!(
-        lower.as_str(),
-        "prologue" | "epilogue" | "épilogue" | "preface" | "préface"
-    )
+    const STANDALONE_HEADINGS: &[&str] = &[
+        "prologue",
+        "epilogue",
+        "épilogue",
+        "preface",
+        "préface",
+        "foreword",
+        "avant-propos",
+        "interlude",
+        "afterword",
+        "postface",
+        "introduction",
+        "conclusion",
+    ];
+    for word in STANDALONE_HEADINGS {
+        if let Some(rest) = lower.strip_prefix(word)
+            && (rest.is_empty()
+                || rest.starts_with(':')
+                || rest.starts_with(" —")
+                || rest.starts_with(" –")
+                || rest.starts_with(" -")
+                || rest.starts_with('—')
+                || rest.starts_with('–'))
+        {
+            return true;
+        }
+    }
+    is_chapter_roman_numeral(&normalized)
+}
+
+/// Standalone uppercase Roman numeral chapter markers (`II`..`L` or `I.`..`L.`).
+/// Bare `"I"` without a trailing dot is excluded so English pronoun fragments are never matched.
+fn is_chapter_roman_numeral(s: &str) -> bool {
+    let (core, has_dot) = match s.strip_suffix('.') {
+        Some(rest) => (rest, true),
+        None => (s, false),
+    };
+    if core.is_empty()
+        || core.len() > 7
+        || !core.bytes().all(|b| matches!(b, b'I' | b'V' | b'X' | b'L'))
+    {
+        return false;
+    }
+    if core == "I" && !has_dot {
+        return false;
+    }
+    parse_roman_up_to_50(core).is_some()
+}
+
+fn parse_roman_up_to_50(s: &str) -> Option<u32> {
+    let mut total = 0u32;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let val = |b: u8| match b {
+            b'I' => 1,
+            b'V' => 5,
+            b'X' => 10,
+            b'L' => 50,
+            _ => 0,
+        };
+        let cur = val(bytes[i]);
+        let next = bytes.get(i + 1).copied().map(val).unwrap_or(0);
+        if cur < next {
+            total += next - cur;
+            i += 2;
+        } else {
+            total += cur;
+            i += 1;
+        }
+    }
+    if !(1..=50).contains(&total) {
+        return None;
+    }
+    // Verify canonical Roman spelling so random strings like "IIV" or "VX" are rejected.
+    let mut rem = total;
+    let mut canonical = String::new();
+    for &(v, sym) in &[
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ] {
+        while rem >= v {
+            canonical.push_str(sym);
+            rem -= v;
+        }
+    }
+    (canonical == s).then_some(total)
 }
 
 fn on_nearby_pages(pages: &[usize]) -> bool {
@@ -1143,7 +1248,7 @@ pub fn prepare_detailed(
     // Block language detection is unconditionally active in v2.0.
     tag_languages(&mut blocks, language);
 
-    let chapters = chapter_structure(&blocks, &block_source_ids, &raw.toc);
+    let chapters = chapter_structure(&blocks, &block_source_ids, &raw.source_units, &raw.toc);
     let author = raw
         .author
         .as_deref()
@@ -1296,47 +1401,93 @@ fn remove_soft_hyphens(blocks: &mut [ReadingBlock], maps: &mut Vec<MapSegment>) 
     }
 }
 
+/// Soft ceiling above which an unheaded/oversized chapter is deterministically split on
+/// scene-break or paragraph boundaries so downstream cast/conductor/voice windows stay bounded.
+const MAX_AUTO_CHAPTER_BYTES: usize = 64 * 1024;
+const TARGET_AUTO_CHAPTER_BYTES: usize = 48 * 1024;
+const MIN_SCENE_BREAK_SPLIT_BYTES: usize = 24 * 1024;
+const MIN_TRAILING_PART_BYTES: usize = 8 * 1024;
+
+fn is_scene_break(trimmed: &str) -> bool {
+    let symbols: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    (3..=16).contains(&symbols.len())
+        && symbols.iter().all(|c| {
+            matches!(
+                *c,
+                '*' | '-' | '—' | '–' | '~' | '#' | '•' | '·' | '=' | '_' | '§' | '❦' | '✦' | '✧'
+            )
+        })
+}
+
 /// Every retained block is addressable in chapter order, including furniture.
-/// Explicit headings open chapters; EPUB TOC / PDF `/Outlines` supply chapter breaks and titles
-/// for source units that have no explicit heading block of their own.
+/// Explicit headings open chapters; EPUB TOC (including `#fragment` offsets) and PDF `/Outlines`
+/// supply chapter breaks and titles at their exact target block; multi-spine EPUBs without
+/// headings or TOC split by spine unit; and genuinely oversized (> 64 KiB) chapters auto-split
+/// deterministically on scene-break or paragraph boundaries.
 fn chapter_structure(
     blocks: &[ReadingBlock],
     block_source_ids: &[Option<String>],
+    source_units: &[SourceUnit],
     toc: &[TocEntry],
 ) -> Vec<Chapter> {
-    let toc_map: HashMap<&str, &str> = toc
+    let unit_starts: HashMap<&str, u64> = source_units
         .iter()
-        .map(|e| (e.source_id.as_str(), e.title.as_str()))
+        .map(|u| (u.source_id.as_str(), u.range.start))
         .collect();
 
-    // Units that already contain an explicit heading block use that heading directly.
-    let mut units_with_heading: HashSet<&str> = HashSet::new();
-    for (b, sid) in blocks.iter().zip(block_source_ids) {
-        if b.role == "heading"
+    let mut unit_content_blocks: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, (block, sid)) in blocks.iter().zip(block_source_ids).enumerate() {
+        if block.role != "furniture"
             && let Some(id) = sid.as_deref()
         {
-            units_with_heading.insert(id);
+            unit_content_blocks.entry(id).or_default().push(idx);
+        }
+    }
+
+    // Resolve each TOC entry (unit-level or `#fragment` byte offset) to its exact target block.
+    // Only skip a TOC entry when that exact target block is already a `heading` block — never let
+    // a later subheading inside the same unit suppress a unit-start TOC break.
+    let mut toc_breaks: HashMap<usize, &str> = HashMap::new();
+    for entry in toc {
+        let Some(indices) = unit_content_blocks.get(entry.source_id.as_str()) else {
+            continue;
+        };
+        let target_idx = match entry.byte_offset {
+            Some(rel_offset) => {
+                let target_global = unit_starts
+                    .get(entry.source_id.as_str())
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(rel_offset);
+                indices.iter().copied().find(|&idx| {
+                    blocks[idx]
+                        .source_ranges
+                        .last()
+                        .is_some_and(|r| r.end > target_global)
+                })
+            }
+            None => indices.first().copied(),
+        };
+        if let Some(idx) = target_idx
+            && blocks[idx].role != "heading"
+        {
+            toc_breaks.entry(idx).or_insert(entry.title.as_str());
         }
     }
 
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut leading_furniture = Vec::new();
-    let mut opened_toc_units: HashSet<&str> = HashSet::new();
 
-    for (block, sid) in blocks.iter().zip(block_source_ids) {
+    for (idx, block) in blocks.iter().enumerate() {
         if chapters.is_empty() && block.role == "furniture" {
             leading_furniture.push(block.block_id.clone());
             continue;
         }
-        let toc_title = sid
-            .as_deref()
-            .filter(|id| !units_with_heading.contains(id) && !opened_toc_units.contains(id))
-            .and_then(|id| toc_map.get(id).copied().map(|t| (id, t)));
-
         if block.role == "heading" {
             let title = block
                 .text
-                .strip_prefix("## ")
+                .strip_prefix("### ")
+                .or_else(|| block.text.strip_prefix("## "))
                 .or_else(|| block.text.strip_prefix("# "))
                 .unwrap_or(&block.text)
                 .to_owned();
@@ -1345,8 +1496,7 @@ fn chapter_structure(
                 title,
                 block_ids: std::mem::take(&mut leading_furniture),
             });
-        } else if let Some((unit_id, title)) = toc_title {
-            opened_toc_units.insert(unit_id);
+        } else if let Some(&title) = toc_breaks.get(&idx) {
             chapters.push(Chapter {
                 chapter_id: format!("chapter-{}", chapters.len() + 1),
                 title: title.to_owned(),
@@ -1373,7 +1523,150 @@ fn chapter_structure(
             block_ids: leading_furniture,
         });
     }
-    chapters
+
+    // Multi-spine EPUB fallback: if a multi-file EPUB had zero headings and zero TOC matches,
+    // split at spine unit boundaries instead of collapsing the entire book into one "Document".
+    let spine_units_with_content: HashSet<&str> = source_units
+        .iter()
+        .filter(|u| u.path.is_some() && unit_content_blocks.contains_key(u.source_id.as_str()))
+        .map(|u| u.source_id.as_str())
+        .collect();
+    if chapters.len() == 1 && chapters[0].title == "Document" && spine_units_with_content.len() >= 2
+    {
+        let mut spine_chapters: Vec<Chapter> = Vec::new();
+        let mut lead = Vec::new();
+        let mut current_unit: Option<&str> = None;
+        for (block, sid) in blocks.iter().zip(block_source_ids) {
+            if spine_chapters.is_empty() && block.role == "furniture" {
+                lead.push(block.block_id.clone());
+                continue;
+            }
+            if block.role != "furniture"
+                && let Some(id) = sid.as_deref()
+                && current_unit != Some(id)
+            {
+                current_unit = Some(id);
+                let idx = spine_chapters.len() + 1;
+                spine_chapters.push(Chapter {
+                    chapter_id: format!("chapter-{idx}"),
+                    title: format!("Chapter {idx}"),
+                    block_ids: std::mem::take(&mut lead),
+                });
+            }
+            if spine_chapters.is_empty() {
+                spine_chapters.push(Chapter {
+                    chapter_id: "chapter-1".into(),
+                    title: "Chapter 1".into(),
+                    block_ids: std::mem::take(&mut lead),
+                });
+            }
+            spine_chapters
+                .last_mut()
+                .unwrap()
+                .block_ids
+                .push(block.block_id.clone());
+        }
+        if spine_chapters.len() >= 2 {
+            chapters = spine_chapters;
+        }
+    }
+
+    split_oversized_chapters(chapters, blocks)
+}
+
+fn split_oversized_chapters(chapters: Vec<Chapter>, blocks: &[ReadingBlock]) -> Vec<Chapter> {
+    let block_map: HashMap<&str, &ReadingBlock> =
+        blocks.iter().map(|b| (b.block_id.as_str(), b)).collect();
+
+    let mut out: Vec<Chapter> = Vec::with_capacity(chapters.len());
+    for chapter in chapters {
+        let mut total_spoken_bytes = 0usize;
+        let mut spoken_blocks = 0usize;
+        for id in &chapter.block_ids {
+            if let Some(b) = block_map.get(id.as_str())
+                && b.role != "furniture"
+            {
+                total_spoken_bytes += b.text.len();
+                spoken_blocks += 1;
+            }
+        }
+        if total_spoken_bytes <= MAX_AUTO_CHAPTER_BYTES || spoken_blocks <= 1 {
+            out.push(chapter);
+            continue;
+        }
+
+        let mut parts: Vec<Vec<String>> = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        let mut current_bytes = 0usize;
+        let mut current_spoken = 0usize;
+        let mut remaining_bytes = total_spoken_bytes;
+
+        for id in chapter.block_ids {
+            let block = block_map.get(id.as_str()).copied();
+            let is_spoken = block.is_some_and(|b| b.role != "furniture");
+            let b_len = if is_spoken {
+                block.map_or(0, |b| b.text.len())
+            } else {
+                0
+            };
+            let scene_break =
+                block.is_some_and(|b| b.role != "furniture" && is_scene_break(&b.text));
+
+            if scene_break
+                && current_spoken > 0
+                && current_bytes >= MIN_SCENE_BREAK_SPLIT_BYTES
+                && remaining_bytes.saturating_sub(b_len) >= MIN_TRAILING_PART_BYTES
+            {
+                current.push(id);
+                parts.push(std::mem::take(&mut current));
+                current_bytes = 0;
+                current_spoken = 0;
+                remaining_bytes = remaining_bytes.saturating_sub(b_len);
+                continue;
+            }
+
+            if is_spoken
+                && current_spoken > 0
+                && current_bytes + b_len > TARGET_AUTO_CHAPTER_BYTES
+                && remaining_bytes >= MIN_TRAILING_PART_BYTES
+            {
+                parts.push(std::mem::take(&mut current));
+                current_bytes = 0;
+                current_spoken = 0;
+            }
+
+            current.push(id);
+            if is_spoken {
+                current_bytes += b_len;
+                current_spoken += 1;
+                remaining_bytes = remaining_bytes.saturating_sub(b_len);
+            }
+        }
+        if !current.is_empty() {
+            parts.push(current);
+        }
+
+        if parts.len() <= 1 {
+            out.push(Chapter {
+                chapter_id: chapter.chapter_id,
+                title: chapter.title,
+                block_ids: parts.into_iter().next().unwrap_or_default(),
+            });
+        } else {
+            for (i, part_ids) in parts.into_iter().enumerate() {
+                out.push(Chapter {
+                    chapter_id: String::new(),
+                    title: format!("{} (Part {})", chapter.title, i + 1),
+                    block_ids: part_ids,
+                });
+            }
+        }
+    }
+
+    for (i, ch) in out.iter_mut().enumerate() {
+        ch.chapter_id = format!("chapter-{}", i + 1);
+    }
+    out
 }
 
 pub(crate) fn normalize_language(language: &str) -> Result<&'static str> {

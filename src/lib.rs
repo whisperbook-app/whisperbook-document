@@ -1,4 +1,4 @@
-//! Independent Whisperbook document processor (Contracts v2.0, ADR 0022/0023).
+//! Independent Whisperbook document processor (Contracts v2.1, ADR 0022/0023/0029).
 //!
 //! Portable requests never carry filesystem paths. All wire DTOs, RFC 8785 JCS canonicalization,
 //! strict JSON parsing, CAS storage, cooperative cancellation, and C ABI / CLI framing come
@@ -214,9 +214,9 @@ pub fn handle_execution(ctx: &mut ExecutionContext<'_>) -> Result<()> {
         .iter()
         .any(|f| !FEATURES.contains(&f.as_str()))
     {
-        return Err(WireError::unsupported(
-            "required feature is not supported by whisperbook-document 2.0.0",
-        ));
+        return Err(WireError::unsupported(format!(
+            "required feature is not supported by {ADAPTER_ID} {ADAPTER_VERSION}"
+        )));
     }
 
     // Enforce optional Invocation.limits on payload size & declared input sizes upfront.

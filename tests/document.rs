@@ -796,7 +796,7 @@ fn cabi_roundtrip_and_strict_json_rejection() {
     assert_eq!(err.code, ErrorCode::InvalidInput);
     assert!(err.message.contains("duplicate"));
 
-    // Verify describe() advertises wire 2.0.0 and single default profile.
+    // Verify describe() advertises wire 2.1.0 and single default profile.
     let caps = whisperbook_document::describe();
     assert_eq!(caps.wire_version, WIRE_VERSION);
     assert!(caps.operations.iter().all(|op| op.profiles.len() == 1));
@@ -850,4 +850,270 @@ fn epub_zip_bomb_and_path_traversal_are_rejected() {
     assert!(!text.contains("secret"));
     assert!(!text.contains("navigation"));
     assert!(!text.contains("footer"));
+}
+
+#[test]
+fn pdf_nested_outlines_and_names_dests_tree_split_omnibus_chapters() {
+    // Omnibus PDF with:
+    // - Container outline node ("The Chronicles") having NO /Dest and 2 child books
+    // - Book 1 ("Book I: Dawn") using PDF 1.2 /Names -> /Dests name tree ("bk1_ch1", "bk1_ch2")
+    // - Book 2 ("Book II: Dusk") using nested child outline on page 3.
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 10 0 R /Names 15 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".into(),
+        {
+            let s = "BT /F1 12 Tf 72 700 Td (First chapter opening text.) Tj ET";
+            format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len())
+        },
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>".into(),
+        {
+            let s = "BT /F1 12 Tf 72 700 Td (Second chapter opening text.) Tj ET";
+            format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len())
+        },
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 9 0 R >>".into(),
+        {
+            let s = "BT /F1 12 Tf 72 700 Td (Third chapter opening text.) Tj ET";
+            format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len())
+        },
+        // 10: Outlines root -> First 11 (container with NO dest, children 12..14)
+        "<< /Type /Outlines /First 11 0 R /Last 11 0 R /Count 4 >>".into(),
+        // 11: Container node without /Dest, has nested /First 12
+        "<< /Title (The Chronicles) /Parent 10 0 R /First 12 0 R /Last 14 0 R >>".into(),
+        // 12: Book 1 via /Names -> /Dests string key, has child 13
+        "<< /Title (Book I: Dawn) /Parent 11 0 R /First 13 0 R /Last 13 0 R /Next 14 0 R /Dest (bk1_ch1) >>".into(),
+        // 13: Nested child chapter on page 2 via /Names -> /Dests
+        "<< /Title (Chapter 2: Shadows) /Parent 12 0 R /Dest (bk1_ch2) >>".into(),
+        // 14: Sibling Book 2 on page 3 via direct array /Dest
+        "<< /Title (Book II: Dusk) /Parent 11 0 R /Prev 12 0 R /Dest [8 0 R /Fit] >>".into(),
+        // 15: /Names dictionary -> /Dests name tree root 16
+        "<< /Dests 16 0 R >>".into(),
+        // 16: /Dests intermediate node with /Kids [17 0 R]
+        "<< /Kids [17 0 R] >>".into(),
+        // 17: /Dests leaf node mapping string names to page dests
+        "<< /Names [(bk1_ch1) [4 0 R /Fit] (bk1_ch2) << /D [6 0 R /Fit] >>] >>".into(),
+    ];
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut offsets = vec![0];
+    for (i, obj) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.push_str(&format!("{} 0 obj\n{obj}\nendobj\n", i + 1));
+    }
+    let xref = pdf.len();
+    pdf.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objects.len() + 1
+    ));
+    for offset in &offsets[1..] {
+        pdf.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    pdf.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    ));
+
+    let mut f = Fixture::new();
+    let (_, _, reading_ref) = f.binary_pipeline(pdf.as_bytes(), "application/pdf", "en");
+    let reading: ReadingBook = f.value(&reading_ref);
+    let titles: Vec<&str> = reading.chapters.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["Book I: Dawn", "Chapter 2: Shadows", "Book II: Dusk"]
+    );
+    assert_complete_chapter_order(&reading);
+}
+
+#[test]
+fn epub3_toc_priority_fragment_splits_header_h1_and_multi_article_spine() {
+    let opf = br#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf">
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="omnibus" href="omnibus.xhtml" media-type="application/xhtml+xml"/>
+    <item id="hdr" href="hdr.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="omnibus"/>
+    <itemref idref="hdr"/>
+  </spine>
+</package>"#;
+    // Landmarks appears BEFORE toc; toc uses #fragment anchors into a single multi-<article> XHTML!
+    let nav = br#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+      <nav epub:type="landmarks"><ol>
+        <li><a href="omnibus.xhtml">Start of Content</a></li>
+      </ol></nav>
+      <nav epub:type="toc"><ol>
+        <li><a href="omnibus.xhtml#sec1">Nine Princes</a></li>
+        <li><a href="omnibus.xhtml#sec2">The Guns of Avalon</a></li>
+        <li><a href="hdr.xhtml">Sign of the Unicorn</a></li>
+      </ol></nav>
+    </body></html>"#;
+    let omnibus = br#"<html><body>
+      <article id="sec1"><p>I awoke in a hospital room with no memory.</p></article>
+      <article id="sec2"><p>The road to Avalon stretched across shadow.</p></article>
+    </body></html>"#;
+    // <header><h1> inside chapter must keep <h1> as heading, not furniture!
+    let hdr = br#"<html><body>
+      <section epub:type="chapter">
+        <header><h1>Sign of the Unicorn</h1><p>Subtitle metadata</p></header>
+        <p>The unicorn appeared at dawn.</p>
+      </section>
+    </body></html>"#;
+
+    let bytes = build_zip(&[
+        (
+            "META-INF/container.xml",
+            br#"<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>"#,
+        ),
+        ("OPS/book.opf", opf),
+        ("OPS/nav.xhtml", nav),
+        ("OPS/omnibus.xhtml", omnibus),
+        ("OPS/hdr.xhtml", hdr),
+    ]);
+
+    let mut f = Fixture::new();
+    let (_, _, reading_ref) = f.binary_pipeline(&bytes, "application/epub+zip", "en");
+    let reading: ReadingBook = f.value(&reading_ref);
+    let titles: Vec<&str> = reading.chapters.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["Nine Princes", "The Guns of Avalon", "Sign of the Unicorn"]
+    );
+    assert!(
+        reading
+            .blocks
+            .iter()
+            .any(|b| b.role == "heading" && b.text == "Sign of the Unicorn")
+    );
+    assert_complete_chapter_order(&reading);
+}
+
+#[test]
+fn epub2_nested_ncx_fragment_toc_and_multi_spine_unheaded_fallback() {
+    // 1. EPUB 2 nested <navPoint> NCX with #fragment links and ignored <pageList>.
+    let opf = br#"<package><manifest>
+      <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+      <item id="part1" href="part1.xhtml" media-type="application/xhtml+xml"/>
+    </manifest><spine toc="ncx"><itemref idref="part1"/></spine></package>"#;
+    let ncx = br#"<ncx>
+      <docTitle><text>Ignored Doc Title</text></docTitle>
+      <navMap>
+        <navPoint id="n1"><navLabel><text>Book One</text></navLabel><content src="part1.xhtml#b1"/>
+          <navPoint id="n2"><navLabel><text>Nested Chapter Two</text></navLabel><content src="part1.xhtml#c2"/></navPoint>
+        </navPoint>
+      </navMap>
+      <pageList><pageTarget><navLabel><text>Page 1</text></navLabel><content src="part1.xhtml"/></pageTarget></pageList>
+    </ncx>"#;
+    let part1 = br#"<html><body>
+      <div id="b1"><p>Opening of book one.</p></div>
+      <a name="c2"></a><p>Opening of nested chapter two.</p>
+    </body></html>"#;
+    let epub2_bytes = build_zip(&[
+        (
+            "META-INF/container.xml",
+            br#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        ),
+        ("book.opf", opf),
+        ("toc.ncx", ncx),
+        ("part1.xhtml", part1),
+    ]);
+    let mut f = Fixture::new();
+    let (_, _, r1) = f.binary_pipeline(&epub2_bytes, "application/epub+zip", "en");
+    let reading1: ReadingBook = f.value(&r1);
+    let titles1: Vec<&str> = reading1.chapters.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles1, ["Book One", "Nested Chapter Two"]);
+    assert_complete_chapter_order(&reading1);
+
+    // 2. Multi-spine EPUB with zero headings and zero TOC splits at spine boundaries.
+    let opf2 = br#"<package><manifest>
+      <item id="s1" href="s1.xhtml" media-type="application/xhtml+xml"/>
+      <item id="s2" href="s2.xhtml" media-type="application/xhtml+xml"/>
+      <item id="s3" href="s3.xhtml" media-type="application/xhtml+xml"/>
+    </manifest><spine><itemref idref="s1"/><itemref idref="s2"/><itemref idref="s3"/></spine></package>"#;
+    let multi_spine = build_zip(&[
+        (
+            "META-INF/container.xml",
+            br#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        ),
+        ("book.opf", opf2),
+        (
+            "s1.xhtml",
+            b"<html><body><p>First spine prose.</p></body></html>",
+        ),
+        (
+            "s2.xhtml",
+            b"<html><body><p>Second spine prose.</p></body></html>",
+        ),
+        (
+            "s3.xhtml",
+            b"<html><body><p>Third spine prose.</p></body></html>",
+        ),
+    ]);
+    let mut f2 = Fixture::new();
+    let (_, _, r2) = f2.binary_pipeline(&multi_spine, "application/epub+zip", "en");
+    let reading2: ReadingBook = f2.value(&r2);
+    let titles2: Vec<&str> = reading2.chapters.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles2, ["Chapter 1", "Chapter 2", "Chapter 3"]);
+    assert_complete_chapter_order(&reading2);
+}
+
+#[test]
+fn heading_form_nbsp_books_roman_numerals_and_oversized_auto_split() {
+    let text = concat!(
+        "Prologue: Before the Fall\n\n",
+        "The sky was dark.\n\n",
+        "Book\u{00a0}1: The Road\n\n",
+        "He walked north.\n\n",
+        "II\n\n",
+        "The gates opened.\n\n",
+        "Interlude\n\n",
+        "A quiet pause.\n\n",
+        "### Final Reckoning\n\n",
+        "The storm broke."
+    );
+    let mut f = Fixture::new();
+    let (_, _, r) = f.pipeline(text, "en");
+    let reading: ReadingBook = f.value(&r);
+    let titles: Vec<&str> = reading.chapters.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Prologue: Before the Fall",
+            "Book\u{00a0}1: The Road",
+            "II",
+            "Interlude",
+            "Final Reckoning"
+        ]
+    );
+    assert_complete_chapter_order(&reading);
+
+    // Oversized unheaded text (> 64 KiB) deterministically auto-splits on scene break / paragraph boundaries.
+    let mut big_paragraphs = Vec::new();
+    for i in 0..220 {
+        if i == 80 || i == 160 {
+            big_paragraphs.push("* * *".to_string());
+        }
+        big_paragraphs.push(format!(
+            "Paragraph {i} tells a long continuous narrative without explicit chapter headings, filling roughly four hundred bytes of spoken prose so that an unheaded omnibus or scanned transcript exceeds the sixty-four kilobyte auto-split safety threshold and breaks deterministically into bounded chapter parts for downstream narration."
+        ));
+    }
+    let big_text = big_paragraphs.join("\n\n");
+    assert!(big_text.len() > 70 * 1024);
+
+    let mut f_big = Fixture::new();
+    let (_, _, r_big) = f_big.pipeline(&big_text, "en");
+    let big_book: ReadingBook = f_big.value(&r_big);
+    assert!(
+        big_book.chapters.len() >= 2,
+        "expected oversized unheaded document to auto-split, got {:?}",
+        big_book
+            .chapters
+            .iter()
+            .map(|c| &c.title)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(big_book.chapters[0].title, "Document (Part 1)");
+    assert_eq!(big_book.chapters[1].title, "Document (Part 2)");
+    assert_complete_chapter_order(&big_book);
 }
