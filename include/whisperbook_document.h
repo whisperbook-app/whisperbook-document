@@ -1,26 +1,41 @@
 #ifndef WHISPERBOOK_DOCUMENT_H
 #define WHISPERBOOK_DOCUMENT_H
-#include <stddef.h>
+
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Store path and invocation must be NUL-terminated UTF-8. Returned JSONL is
-   library allocated. The call is synchronous and does not retain arguments. */
-char *wb_document_call(const char *store_path, const char *invocation_json);
-/* Optional callbacks run synchronously and serially on the calling thread.
-   on_event receives progress only, borrowed UTF-8 bytes (no newline/NUL guarantee)
-   valid until callback return. Returned JSONL replays identical progress plus
-   artifact/terminal events in one contiguous attempt sequence. Extraction 100%
-   is not book readiness. Neither callback nor user is retained; callbacks must
-   not unwind/throw. NULL callbacks are allowed. Nonzero requests cancellation;
-   third-party parsing/decompression remains non-preemptible. */
-typedef void (*wb_document_event_cb)(void *user, const char *event_json, size_t length);
-typedef int (*wb_document_cancel_cb)(void *user);
-char *wb_document_call_with_events(const char *store_path, const char *invocation_json,
-                                 wb_document_event_cb on_event,
-                                 wb_document_cancel_cb is_cancelled, void *user);
-void wb_document_free(char *result);
+
+/* Uniform Contracts v2.0 C ABI (ADR 0023).
+ *
+ * All string arguments and return values are NUL-terminated UTF-8.
+ * Every returned pointer is library-allocated and must be freed exactly once
+ * with `wb_document_free`.
+ *
+ * `wb_document_call` and `wb_document_call_with_events` return a JSON array of
+ * Contracts v2.0 Event objects ending with a terminal event (`completed`,
+ * `failed`, or `cancelled`), even on pre-execution parse failures or panics.
+ */
+
+typedef void (*wb_document_event_cb)(const char *event_json, void *user_data);
+typedef bool (*wb_document_cancel_cb)(void *user_data);
+
+char *wb_document_describe(void);
+
+char *wb_document_call(const char *invocation_json, const char *store_path);
+
+char *wb_document_call_with_events(
+    const char *invocation_json,
+    const char *store_path,
+    wb_document_event_cb event_cb,
+    wb_document_cancel_cb cancel_cb,
+    void *user_data);
+
+void wb_document_free(char *ptr);
+
 #ifdef __cplusplus
 }
 #endif
+
 #endif

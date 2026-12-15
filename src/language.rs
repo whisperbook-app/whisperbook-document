@@ -41,10 +41,12 @@ impl Lang {
         }
     }
     pub(crate) fn parse(code: &str) -> Option<Self> {
-        match code {
-            "en" => Some(Lang::En),
-            "fr" => Some(Lang::Fr),
-            _ => None,
+        if code.eq_ignore_ascii_case("en") {
+            Some(Lang::En)
+        } else if code.eq_ignore_ascii_case("fr") {
+            Some(Lang::Fr)
+        } else {
+            None
         }
     }
     fn other(self) -> Self {
@@ -283,10 +285,10 @@ fn lexicon() -> &'static HashMap<&'static str, Mark> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
+    use whisperbook_wire::sha256_hex;
 
     /// Crate version that the fingerprint below belongs to.
-    const FINGERPRINT_VERSION: &str = "1.6.0";
+    const FINGERPRINT_VERSION: &str = "2.1.0";
     const FINGERPRINT: &str = "8eead0dfbc6e4f306f95122e2cd4d29df341350b6eac67b7fb692ec6f63c48b6";
 
     /// Everything the detector decides with, except its control flow (that is covered by
@@ -299,7 +301,7 @@ mod tests {
              {ELISIONS:?}|{FRENCH_ACCENTS}|{THIRD_ACCENTS}|{QUOTE_PAIRS:?}|{EN_CLITIC_TAILS:?}|\
              {EN_CLITIC_EVIDENCE:?}"
         );
-        let fingerprint = format!("{:x}", Sha256::digest(description.as_bytes()));
+        let fingerprint = sha256_hex(description.as_bytes());
         assert_eq!(
             (FINGERPRINT_VERSION, fingerprint.as_str()),
             (env!("CARGO_PKG_VERSION"), FINGERPRINT),

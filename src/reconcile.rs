@@ -1,39 +1,67 @@
-use crate::{
-    Error, Result,
-    document::*,
-    protocol::{ArtifactRef, ByteRange},
-    store::Store,
-};
+//! Durable correction re-anchoring (`document.reconcile`, Contracts v2.0).
+use crate::document::*;
 use std::collections::{HashMap, HashSet};
+use whisperbook_wire::{
+    ARTIFACT_SCHEMA_VERSION, ArtifactRef, ByteRange, CancellationToken, Coverage, CoverageStatus,
+    Result, Store, WireError,
+};
+
 pub fn validate_reading(store: &Store, reading: &ReadingBook) -> Result<(RawBook, String)> {
-    let raw: RawBook = store.json(&reading.raw_book, "whisperbook.raw_book")?;
-    let source = validate_raw(store, &raw)?;
+    validate_reading_with_cancel(store, reading, &CancellationToken::new())
+}
+
+fn validate_reading_with_cancel(
+    store: &Store,
+    reading: &ReadingBook,
+    cancel: &CancellationToken,
+) -> Result<(RawBook, String)> {
+    cancel.check()?;
+    let raw: RawBook = store.read_json(&reading.raw_book, "whisperbook.raw_book")?;
+    let source = validate_raw_with_cancel(store, &raw, cancel)?;
     let raw_blocks: HashMap<_, _> = raw
         .blocks
         .iter()
         .map(|b| (b.block_id.as_str(), b))
         .collect();
-    let mut ids = HashSet::new();
-    let mut blocks = HashMap::new();
+    let mut ids = HashSet::with_capacity(reading.blocks.len());
+    let mut blocks = HashMap::with_capacity(reading.blocks.len());
     for b in &reading.blocks {
+        cancel.check()?;
         if !ids.insert(&b.block_id) {
-            return Err(Error::invalid("duplicate reading block ID"));
+            return Err(WireError::invalid_input("duplicate reading block ID"));
         }
         blocks.insert(b.block_id.as_str(), b);
         for r in &b.source_ranges {
-            r.slice(&source)?;
+            slice_range(&source, *r)?;
+        }
+        let mut prev_lang_end = 0u64;
+        for lr in &b.language_ranges {
+            slice_range(&b.text, lr.range)?;
+            if lr.range.start < prev_lang_end || lr.range.start >= lr.range.end {
+                return Err(WireError::invalid_input(
+                    "language ranges must ascend and be nonempty",
+                ));
+            }
+            prev_lang_end = lr.range.end;
+        }
+        for sr in &b.style_ranges {
+            slice_range(&b.text, sr.range)?;
+            if sr.range.start >= sr.range.end {
+                return Err(WireError::invalid_input("style ranges must be nonempty"));
+            }
         }
     }
-    let mut ends = HashMap::new();
+    let mut ends: HashMap<&String, u64> = HashMap::new();
     for m in &reading.source_map {
+        cancel.check()?;
         let b = blocks
             .get(m.block_id.as_str())
-            .ok_or_else(|| Error::invalid("source_map block is missing"))?;
+            .ok_or_else(|| WireError::invalid_input("source_map block is missing"))?;
         let r = raw_blocks
             .get(m.raw_block_id.as_str())
-            .ok_or_else(|| Error::invalid("source_map raw block is missing"))?;
-        if m.reading_range.slice(&b.text)? != m.raw_range.slice(&r.text)? {
-            return Err(Error::invalid("source_map content differs"));
+            .ok_or_else(|| WireError::invalid_input("source_map raw block is missing"))?;
+        if slice_range(&b.text, m.reading_range)? != slice_range(&r.text, m.raw_range)? {
+            return Err(WireError::invalid_input("source_map content differs"));
         }
         let absolute_start = r.source_range.start + m.raw_range.start;
         let absolute_end = r.source_range.start + m.raw_range.end;
@@ -42,76 +70,77 @@ pub fn validate_reading(store: &Store, reading: &ReadingBook) -> Result<(RawBook
             .iter()
             .any(|range| range.start <= absolute_start && range.end >= absolute_end)
         {
-            return Err(Error::invalid(
+            return Err(WireError::invalid_input(
                 "source_map lies outside reading provenance ranges",
             ));
         }
         if m.reading_range.start < *ends.get(&m.block_id).unwrap_or(&0) {
-            return Err(Error::invalid("overlapping source map"));
+            return Err(WireError::invalid_input("overlapping source map"));
         }
         ends.insert(&m.block_id, m.reading_range.end);
     }
     for c in &reading.chapters {
         for id in &c.block_ids {
             if !ids.contains(id) {
-                return Err(Error::invalid("chapter references missing block"));
+                return Err(WireError::invalid_input("chapter references missing block"));
             }
         }
     }
     Ok((raw, source))
 }
-/// Reconcile reads block text only to anchor corrections, so it accepts a reading_book of
-/// version 1 or 2; language tags play no part in placement. Version 1 forbids them and
-/// version 2 ranges must be valid, as in the schema.
-fn read_reading_book(store: &Store, r: &ArtifactRef) -> Result<ReadingBook> {
-    let book: ReadingBook = store.json_versions(r, "whisperbook.reading_book", &[1, 2])?;
-    for block in &book.blocks {
-        if r.schema_version == 1 && (block.language.is_some() || !block.language_ranges.is_empty())
-        {
-            return Err(Error::invalid(
-                "reading_book version 1 forbids language tags",
-            ));
-        }
-        let mut previous_end = 0;
-        for item in &block.language_ranges {
-            item.range.slice(&block.text)?;
-            if item.range.start < previous_end || item.range.start >= item.range.end {
-                return Err(Error::invalid(
-                    "language ranges must ascend and be nonempty",
-                ));
-            }
-            previous_end = item.range.end;
-        }
-    }
-    Ok(book)
-}
+
 pub fn reconcile(
     store: &Store,
     reading_ref: &ArtifactRef,
     corrections_ref: &ArtifactRef,
     previous_ref: Option<&ArtifactRef>,
 ) -> Result<ArtifactRef> {
-    let reading = read_reading_book(store, reading_ref)?;
-    let (raw, source) = validate_reading(store, &reading)?;
+    reconcile_detailed(
+        store,
+        reading_ref,
+        corrections_ref,
+        previous_ref,
+        &CancellationToken::new(),
+    )
+    .map(|o| o.refs.into_iter().next().unwrap())
+}
+
+pub fn reconcile_detailed(
+    store: &Store,
+    reading_ref: &ArtifactRef,
+    corrections_ref: &ArtifactRef,
+    previous_ref: Option<&ArtifactRef>,
+    cancel: &CancellationToken,
+) -> Result<OperationOutput> {
+    cancel.check()?;
+    let reading: ReadingBook = store.read_json(reading_ref, "whisperbook.reading_book")?;
+    let (raw, source) = validate_reading_with_cancel(store, &reading, cancel)?;
     let previous = if let Some(r) = previous_ref {
-        let b = read_reading_book(store, r)?;
-        let (rb, text) = validate_reading(store, &b)?;
+        let b: ReadingBook = store.read_json(r, "whisperbook.reading_book")?;
+        let (rb, text) = validate_reading_with_cancel(store, &b, cancel)?;
         Some((rb, text))
     } else {
         None
     };
-    let corrections: Corrections = store.json(corrections_ref, "whisperbook.corrections")?;
-    let mut placements = Vec::new();
-    let mut ids = HashSet::new();
+    let corrections: Corrections = store.read_json(corrections_ref, "whisperbook.corrections")?;
+    let raw_blocks: HashMap<_, _> = raw.blocks.iter().map(|b| (&b.block_id, b)).collect();
+
+    // Lazily pre-normalize reading blocks at most ONCE across all changed-source corrections.
+    type NormalizedBlock<'a> = (&'a str, String, Vec<(usize, usize, usize)>);
+    let mut normalized_blocks: Option<Vec<NormalizedBlock<'_>>> = None;
+
+    let mut placements = Vec::with_capacity(corrections.corrections.len());
+    let mut ids = HashSet::with_capacity(corrections.corrections.len());
     for correction in corrections.corrections {
+        cancel.check()?;
         if !ids.insert(correction.correction_id.clone()) {
-            return Err(Error::invalid("duplicate correction identity"));
+            return Err(WireError::invalid_input("duplicate correction identity"));
         }
         if !matches!(
             correction.kind.as_str(),
             "speaker" | "role" | "text" | "inclusion" | "voice" | "regenerate"
         ) {
-            return Err(Error::invalid("unknown correction kind"));
+            return Err(WireError::invalid_input("unknown correction kind"));
         }
         let anchor = &correction.anchor;
         let same = anchor.source_snapshot == raw.source_snapshot;
@@ -135,20 +164,20 @@ pub fn reconcile(
             placements.push(placement);
             continue;
         };
-        let quoted = anchor.range.slice(anchor_text)?;
+        let quoted = slice_range(anchor_text, anchor.range)?;
         if anchor.quote.is_empty() {
-            return Err(Error::invalid("anchor quote is empty"));
+            return Err(WireError::invalid_input("anchor quote is empty"));
         }
-        // Evidence that disagrees with its own source leaves this correction unplaced.
+        let a_start = anchor.range.start as usize;
+        let a_end = anchor.range.end as usize;
         if quoted != anchor.quote
-            || !anchor_text[..anchor.range.start].ends_with(&anchor.prefix)
-            || !anchor_text[anchor.range.end..].starts_with(&anchor.suffix)
+            || !anchor_text[..a_start].ends_with(&anchor.prefix)
+            || !anchor_text[a_end..].starts_with(&anchor.suffix)
         {
             placements.push(placement);
             continue;
         }
         if same {
-            let raw_blocks: HashMap<_, _> = raw.blocks.iter().map(|b| (&b.block_id, b)).collect();
             let mut segments = Vec::new();
             for m in &reading.source_map {
                 let rb = raw_blocks[&m.raw_block_id];
@@ -168,21 +197,34 @@ pub fn reconcile(
             }
             attach(&mut placement, coalesce(segments));
         } else {
-            // A changed source requires normalised quote evidence. Repeated evidence stays ambiguous.
-            let quotes = quote_variants(&anchor.quote);
-            let prefixes = quote_variants(&anchor.prefix);
-            let suffixes = quote_variants(&anchor.suffix);
+            let norm_blocks = normalized_blocks.get_or_insert_with(|| {
+                reading
+                    .blocks
+                    .iter()
+                    .map(|b| {
+                        let (norm, map) = normalise(&b.text);
+                        (b.block_id.as_str(), norm, map)
+                    })
+                    .collect()
+            });
+            let quotes: Vec<String> = quote_variants(&anchor.quote)
+                .into_iter()
+                .map(|q| normalise(&q).0.trim().to_owned())
+                .filter(|q| !q.is_empty())
+                .collect();
+            let prefixes: Vec<String> = quote_variants(&anchor.prefix)
+                .into_iter()
+                .map(|p| normalise(&p).0.trim().to_owned())
+                .collect();
+            let suffixes: Vec<String> = quote_variants(&anchor.suffix)
+                .into_iter()
+                .map(|p| normalise(&p).0.trim().to_owned())
+                .collect();
             let mut candidates: Vec<(PlacementSegment, bool)> = Vec::new();
-            for b in &reading.blocks {
-                let (norm, map) = normalise(&b.text);
+            for (block_id, norm, map) in norm_blocks.iter() {
                 let mut found: Vec<(usize, usize, usize, usize)> = Vec::new();
                 for q in &quotes {
-                    let q = normalise(q).0;
-                    let q = q.trim();
-                    if q.is_empty() {
-                        continue;
-                    }
-                    for (start, _) in norm.match_indices(q) {
+                    for (start, _) in norm.match_indices(q.as_str()) {
                         let end = start + q.len();
                         let i = map.partition_point(|m| m.0 < start);
                         let j = map.partition_point(|m| m.0 < end);
@@ -196,16 +238,15 @@ pub fn reconcile(
                 for (os, oe, ns, ne) in found {
                     let before = norm[..ns].trim_end();
                     let after = norm[ne..].trim_start();
-                    let context = prefixes
-                        .iter()
-                        .any(|p| before.ends_with(normalise(p).0.trim()))
-                        && suffixes
-                            .iter()
-                            .any(|p| after.starts_with(normalise(p).0.trim()));
+                    let context = prefixes.iter().any(|p| before.ends_with(p.as_str()))
+                        && suffixes.iter().any(|p| after.starts_with(p.as_str()));
                     candidates.push((
                         PlacementSegment {
-                            block_id: b.block_id.clone(),
-                            range: ByteRange { start: os, end: oe },
+                            block_id: (*block_id).to_owned(),
+                            range: ByteRange {
+                                start: os as u64,
+                                end: oe as u64,
+                            },
                         },
                         context,
                     ));
@@ -222,7 +263,7 @@ pub fn reconcile(
                 contextual
             };
             if chosen.len() == 1 {
-                attach(&mut placement, chosen)
+                attach(&mut placement, chosen);
             } else if !chosen.is_empty() {
                 placement.status = "ambiguous".into();
                 placement.candidates = Some(chosen);
@@ -230,17 +271,29 @@ pub fn reconcile(
         }
         placements.push(placement);
     }
-    store.write_json(
+
+    let rec_ref = store.put_json(
         "whisperbook.reconciliation",
         &Reconciliation {
             schema_id: "whisperbook.reconciliation".into(),
-            schema_version: 1,
+            schema_version: ARTIFACT_SCHEMA_VERSION,
             reading_book: reading_ref.clone(),
             corrections: corrections_ref.clone(),
             placements,
         },
-    )
+    )?;
+
+    Ok(OperationOutput {
+        refs: vec![rec_ref],
+        coverage: Coverage {
+            status: CoverageStatus::Complete,
+            source_ranges: None,
+            missing_ranges: None,
+        },
+        observations: Vec::new(),
+    })
 }
+
 fn attach(p: &mut Placement, segments: Vec<PlacementSegment>) {
     if segments.is_empty() {
         return;
@@ -248,11 +301,12 @@ fn attach(p: &mut Placement, segments: Vec<PlacementSegment>) {
     p.status = "attached".into();
     if segments.len() == 1 {
         p.block_id = Some(segments[0].block_id.clone());
-        p.range = Some(segments[0].range.clone());
+        p.range = Some(segments[0].range);
     } else {
         p.segments = Some(segments);
     }
 }
+
 fn coalesce(segments: Vec<PlacementSegment>) -> Vec<PlacementSegment> {
     let mut out: Vec<PlacementSegment> = Vec::new();
     for s in segments {
@@ -267,10 +321,7 @@ fn coalesce(segments: Vec<PlacementSegment>) -> Vec<PlacementSegment> {
     }
     out
 }
-/// Normalise for comparison: NFC per starter cluster, whitespace runs to one
-/// space, typographic quotes folded, soft hyphens dropped. The map holds
-/// `(normalised_start, original_start, original_end)` per normalised char so
-/// matches convert back to exact original byte ranges on cluster boundaries.
+
 fn normalise(s: &str) -> (String, Vec<(usize, usize, usize)>) {
     use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
     fn flush(
@@ -324,9 +375,7 @@ fn normalise(s: &str) -> (String, Vec<(usize, usize, usize)>) {
     flush(&mut chunk, span, &mut out, &mut map);
     (out, map)
 }
-/// A line-end hyphen between letters is repaired by this module either by
-/// dropping the hyphen or by keeping it without the break. Try both, plus the
-/// plain whitespace-collapsed form.
+
 fn quote_variants(q: &str) -> Vec<String> {
     let chars: Vec<char> = q.chars().collect();
     let mut sites = Vec::new();
@@ -351,7 +400,6 @@ fn quote_variants(q: &str) -> Vec<String> {
     if sites.is_empty() {
         return out;
     }
-    // 0 = collapse only, 1 = drop hyphen and break, 2 = keep hyphen, drop break.
     let rebuild = |choices: &dyn Fn(usize) -> u8| {
         let mut s = String::new();
         let mut i = 0;

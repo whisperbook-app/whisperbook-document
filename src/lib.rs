@@ -1,614 +1,524 @@
-//! Independent Whisperbook document processor. Portable requests never carry filesystem paths.
-pub mod control;
+//! Independent Whisperbook document processor (Contracts v2.1, ADR 0022/0023/0029).
+//!
+//! Portable requests never carry filesystem paths. All wire DTOs, RFC 8785 JCS canonicalization,
+//! strict JSON parsing, CAS storage, cooperative cancellation, and C ABI / CLI framing come
+//! from `whisperbook-wire`.
 pub mod document;
 pub mod extract;
 mod language;
-pub mod protocol;
-mod reconcile;
-pub mod store;
-mod strict_json;
-use protocol::{ArtifactRef, ErrorBody, Event, Invocation};
+pub mod reconcile;
+
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Map;
+use std::collections::BTreeMap;
+use std::ffi::{c_char, c_void};
 use std::path::Path;
-pub type Result<T> = std::result::Result<T, Error>;
-#[derive(Debug, thiserror::Error)]
-#[error("{code}: {message}")]
-pub struct Error {
-    pub code: String,
-    pub message: String,
-}
-impl Error {
-    pub fn new(code: &str, message: &str) -> Self {
-        Self {
-            code: match code {
-                c if c.starts_with("unsupported") => "unsupported",
-                "resource_limit" => "resource_exhausted",
-                "invalid_artifact" | "digest_collision" => "integrity_failure",
-                "io_error" => "unavailable",
-                "artifact_access_denied" => "invalid_input",
-                c => c,
-            }
-            .into(),
-            message: message.into(),
-        }
-    }
-    pub fn invalid(message: &str) -> Self {
-        Self::new("invalid_input", message)
-    }
-    pub fn limit(message: &str) -> Self {
-        Self::new("resource_limit", message)
-    }
-}
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Self::new("io_error", &e.to_string())
-    }
-}
-impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Self::invalid(&e.to_string())
-    }
-}
+pub use whisperbook_wire as wire;
+use whisperbook_wire::{
+    ARTIFACT_SCHEMA_VERSION, ArtifactRef, Capabilities, CollectingSink, CommercialUse,
+    DEFAULT_MAX_JSON_BYTES, Event, EventEmitter, ExecutionResult, Invocation, LicenceAppliesTo,
+    LicenceInfo, OPERATION_VERSION, OperationCapability, PackDefinition, ProfileEntry, Provenance,
+    Result, SchemaVersions, Store, StoreLimits, TransportKind, WIRE_VERSION, WireError,
+    cabi::{
+        self, ExecutionContext, WbCancelCallback, WbEventCallback, free_c_string, into_c_string,
+        run_cabi_call, run_cabi_call_with_events,
+    },
+    canonical_bytes, from_str_strict,
+};
+
+pub const ADAPTER_ID: &str = "whisperbook-document";
+pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const LANGUAGES: &[&str] = &["en", "fr"];
+const MEDIA_TYPES: &[&str] = &[
+    "text/plain",
+    "text/html",
+    "application/xhtml+xml",
+    "application/epub+zip",
+    "application/pdf",
+];
+const FEATURES: &[&str] = &[
+    "document.capture.artifact",
+    "document.epub.spine",
+    "document.epub.metadata",
+    "document.pdf.text",
+    "document.pdf.outlines",
+    "document.html.snapshot",
+    "document.source_map",
+    "reading.block_language",
+    "reading.style_ranges",
+    "grants.dereferenced",
+];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Capture {
+struct CapturePayload {
     content_utf8: Option<String>,
     content_artifact: Option<ArtifactRef>,
     media_type: String,
     source_name: String,
     language: String,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Extract {
+struct ExtractPayload {
     source_snapshot: ArtifactRef,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Prepare {
+struct PreparePayload {
     raw_book: ArtifactRef,
     language: String,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Reconcile {
+struct ReconcilePayload {
     reading_book: ArtifactRef,
     corrections: ArtifactRef,
     previous_reading_book: Option<ArtifactRef>,
 }
-/// Feature token for per-block language (reading_book version 2); advertised by and valid
-/// for `document.prepare` only.
-pub const BLOCK_LANGUAGE_FEATURE: &str = "reading.block_language.v1";
-const BASE_FEATURES: &[&str] = &[
-    "document.capture.artifact",
-    "document.epub.spine",
-    "document.pdf.text",
-    "document.html.snapshot",
-    "document.source_map",
-];
-/// Languages every operation and every profile entry handles.
-const LANGUAGES: &[&str] = &["en", "fr"];
-/// The released adapter version before block language and the 1.2.0 preparation rules
-/// (1.1.0, PDF batches). Requests pinned to it keep working and keep its version-1 output;
-/// it never had the detector, so it cannot carry the block-language feature. 1.0.0 is not
-/// accepted: release 1.1.0 already stopped accepting it.
-pub const PRIOR_ADAPTER_VERSION: &str = "1.1.0";
-/// The release before the title-line rule (1.2.0: block language, wrapped lines, ASCII
-/// dialogue dashes). Requests pinned to it keep working and keep its output byte for byte.
-pub const BLOCK_LANGUAGE_ADAPTER_VERSION: &str = "1.2.0";
-/// The release before the repeated-chapter-heading rule (1.3.0: the plain-text title
-/// line). Requests pinned to it keep working and keep its output byte for byte.
-pub const TITLE_LINE_ADAPTER_VERSION: &str = "1.3.0";
-/// The release before the nearby-running-line rule (1.4.0: a chapter heading that comes
-/// back far apart is a heading). Requests pinned to it keep working and keep its output
-/// byte for byte.
-pub const REPEATED_HEADINGS_ADAPTER_VERSION: &str = "1.4.0";
-/// The release before the PDF line-layout rule (1.5.0: a short line that comes back at
-/// page edges far apart is not a running header). Requests pinned to it keep working and
-/// keep its output byte for byte.
-pub const NEARBY_RUNNING_LINES_ADAPTER_VERSION: &str = "1.5.0";
-const CURRENT_ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Profile entries: the current release first, then the earlier ones, newest first.
-const ENTRY_VERSIONS: [&str; 6] = [
-    CURRENT_ADAPTER_VERSION,
-    NEARBY_RUNNING_LINES_ADAPTER_VERSION,
-    REPEATED_HEADINGS_ADAPTER_VERSION,
-    TITLE_LINE_ADAPTER_VERSION,
-    BLOCK_LANGUAGE_ADAPTER_VERSION,
-    PRIOR_ADAPTER_VERSION,
-];
-/// Releases that never had the title-line rule of 1.3.0.
-const BEFORE_TITLE_LINE: [&str; 2] = [BLOCK_LANGUAGE_ADAPTER_VERSION, PRIOR_ADAPTER_VERSION];
-/// Releases that never had the repeated-chapter-heading rule of 1.4.0.
-const BEFORE_REPEATED_HEADINGS: [&str; 3] = [
-    TITLE_LINE_ADAPTER_VERSION,
-    BLOCK_LANGUAGE_ADAPTER_VERSION,
-    PRIOR_ADAPTER_VERSION,
-];
-/// Releases that never had the nearby-running-line rule of 1.5.0.
-const BEFORE_NEARBY_RUNNING_LINES: [&str; 4] = [
-    REPEATED_HEADINGS_ADAPTER_VERSION,
-    TITLE_LINE_ADAPTER_VERSION,
-    BLOCK_LANGUAGE_ADAPTER_VERSION,
-    PRIOR_ADAPTER_VERSION,
-];
-/// Releases that never had the PDF line-layout rule of 1.6.0.
-const BEFORE_LINE_LAYOUT: [&str; 5] = [
-    NEARBY_RUNNING_LINES_ADAPTER_VERSION,
-    REPEATED_HEADINGS_ADAPTER_VERSION,
-    TITLE_LINE_ADAPTER_VERSION,
-    BLOCK_LANGUAGE_ADAPTER_VERSION,
-    PRIOR_ADAPTER_VERSION,
-];
-/// The one source of truth for features: what a profile entry honours. `describe` advertises
-/// it and `run` enforces it. The operation-level list is the current entry's list.
-fn entry_features(operation_id: &str, adapter_version: &str) -> Vec<&'static str> {
-    let mut features = BASE_FEATURES.to_vec();
-    if operation_id == "document.prepare" && adapter_version != PRIOR_ADAPTER_VERSION {
-        features.push(BLOCK_LANGUAGE_FEATURE);
-    }
-    features
-}
-/// Payload reference fields each operation dereferences, with their artifact schema.
-fn input_fields(operation_id: &str) -> &'static [(&'static str, &'static str)] {
-    match operation_id {
-        "document.extract" => &[("source_snapshot", "source_snapshot")],
-        "document.prepare" => &[("raw_book", "raw_book")],
-        "document.reconcile" => &[
-            ("reading_book", "reading_book"),
-            ("corrections", "corrections"),
-            ("previous_reading_book", "reading_book"),
-        ],
-        _ => &[],
+
+fn schema_v2(name: &str) -> SchemaVersions {
+    SchemaVersions {
+        schema_id: format!("whisperbook.{name}"),
+        versions: vec![ARTIFACT_SCHEMA_VERSION],
     }
 }
-/// Artifact versions an operation reads for an input schema. Reconcile reads block text
-/// only, so it reads either reading_book version.
-fn input_versions(operation_id: &str, schema: &str) -> &'static [u32] {
-    if operation_id == "document.reconcile" && schema == "reading_book" {
-        &[1, 2]
-    } else {
-        &[1]
+
+fn default_profile() -> ProfileEntry {
+    let mut labels = BTreeMap::new();
+    labels.insert("en".into(), "Built-in Document Processor".into());
+    labels.insert("fr".into(), "Processeur de documents intégré".into());
+
+    ProfileEntry {
+        profile_id: "default".into(),
+        adapter_id: ADAPTER_ID.into(),
+        adapter_version: ADAPTER_VERSION.into(),
+        model_assets: Vec::new(),
+        semantic_settings: Map::new(),
+        default_runtime_hints: None,
+        languages: Some(LANGUAGES.iter().map(|s| (*s).to_owned()).collect()),
+        features: Some(FEATURES.iter().map(|s| (*s).to_owned()).collect()),
+        pack: Some(PackDefinition {
+            pack_id: "document-builtin".into(),
+            labels,
+            axes: Vec::new(),
+        }),
+        option_values: Some(BTreeMap::new()),
+        licences: Some(vec![LicenceInfo {
+            name: "MIT License".into(),
+            spdx: Some("MIT".into()),
+            applies_to: LicenceAppliesTo::Runtime,
+            commercial_use: CommercialUse::Allowed,
+            acceptance_required: false,
+            text: None,
+            permissive_fallback: None,
+        }]),
     }
 }
-fn profile_for(operation_id: &str, adapter_version: &str) -> Value {
-    json!({"profile_id":"default","adapter_id":"whisperbook-document","adapter_version":adapter_version,"model_assets":[],"settings":{},"languages":LANGUAGES,"features":entry_features(operation_id, adapter_version)})
-}
-pub fn describe() -> Value {
-    let schema = |name: &str, versions: &[u32]| json!({"schema_id":format!("whisperbook.{name}"),"versions":versions});
-    let operations = [
-        ("document.capture", "source_snapshot"),
-        ("document.extract", "raw_book"),
-        ("document.prepare", "reading_book"),
-        ("document.reconcile", "reconciliation"),
-    ]
-    .into_iter()
-    .map(|(id, output)| {
-        let mut outputs = Vec::new();
-        if matches!(id, "document.capture" | "document.extract") {
-            outputs.push(schema("source_bytes", &[1]));
-        }
-        // Version 2 is produced only for a request that requires the block-language feature.
-        outputs.push(schema(
-            output,
-            if id == "document.prepare" { &[1, 2] } else { &[1] },
-        ));
-        let mut inputs: Vec<&str> = Vec::new();
-        for (_, name) in input_fields(id) {
-            if !inputs.contains(name) {
-                inputs.push(name);
-            }
-        }
-        json!({
-            "operation_id": id,
-            "operation_versions": [1],
-            "input_schema_versions": inputs
-                .into_iter()
-                .map(|name| schema(name, input_versions(id, name)))
-                .collect::<Vec<_>>(),
-            "output_schema_versions": outputs,
-            "features": entry_features(id, CURRENT_ADAPTER_VERSION),
-            "languages": LANGUAGES,
-            "media_types": ["text/plain", "text/html", "application/xhtml+xml", "application/epub+zip", "application/pdf"],
-            // Current profile first, earlier ones after it; each lists only what it honours.
-            "profiles": ENTRY_VERSIONS.map(|v| profile_for(id, v)),
-        })
-    })
-    .collect::<Vec<_>>();
-    json!({"wire_version":"1.2.0","adapter_id":"whisperbook-document","adapter_version":CURRENT_ADAPTER_VERSION,"operations":operations,"diagnostic":false})
-}
-/// Host-local controls. PDF output/pages and preparation blocks check cancellation.
-pub struct ExecutionContext {
-    pub store_path: std::path::PathBuf,
-    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub max_input_bytes: usize,
-}
-impl ExecutionContext {
-    pub fn new(path: impl AsRef<Path>) -> Self {
-        Self {
-            store_path: path.as_ref().into(),
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            max_input_bytes: store::MAX_BYTES,
-        }
-    }
-}
-pub fn execute(invocation: &Invocation, store_path: impl AsRef<Path>) -> Vec<Event> {
-    execute_with_context(invocation, &ExecutionContext::new(store_path))
-}
-pub fn execute_with_context(invocation: &Invocation, context: &ExecutionContext) -> Vec<Event> {
-    execute_with_callbacks(invocation, context, &|| false, &|_| {})
-}
-/// Progress is delivered while work runs; the returned stream includes the same events.
-pub fn execute_with_callbacks(
-    invocation: &Invocation,
-    context: &ExecutionContext,
-    is_cancelled: &dyn Fn() -> bool,
-    on_progress: &dyn Fn(&Event),
-) -> Vec<Event> {
-    let events = std::cell::RefCell::new(Vec::new());
-    let cancelled =
-        || context.cancelled.load(std::sync::atomic::Ordering::Relaxed) || is_cancelled();
-    let progress = |p: control::Progress| {
-        let event = Event {
-            execution_id: invocation.execution_id.clone(),
-            attempt_id: invocation.attempt_id.clone(),
-            sequence: events.borrow().len() as u64,
-            event_type: "progress".into(),
-            done: Some(p.completed_pages as u64),
-            total: Some(p.total_pages as u64),
-            message: Some(format!(
-                "PDF text extraction: {} / {} pages; {} UTF-8 bytes; batch {} pages / {} bytes",
-                p.completed_pages, p.total_pages, p.extracted_bytes, p.batch_pages, p.batch_bytes
-            )),
-            artifact: None,
-            result: None,
-            error: None,
-        };
-        on_progress(&event);
-        events.borrow_mut().push(event);
-    };
-    let result = if cancelled() {
-        Err(Error::new("cancelled", "execution cancelled before work"))
-    } else if invocation
-        .request
-        .input_artifacts
-        .iter()
-        .any(|r| r.byte_length > context.max_input_bytes as u64)
-        || serde_json::to_vec(&invocation.request.payload)
-            .map(|v| v.len() > context.max_input_bytes)
-            .unwrap_or(true)
-    {
-        Err(Error::limit("host input limit exceeded"))
-    } else {
-        run(
-            invocation,
-            &context.store_path,
-            &control::Control {
-                cancelled: &cancelled,
-                progress: &progress,
-            },
-        )
-    };
-    let result = if cancelled() {
-        Err(Error::new(
-            "cancelled",
-            "execution cancelled at operation boundary",
-        ))
-    } else {
-        result
-    };
-    let mut events = events.into_inner();
-    let mut event = |kind: &str,
-                     artifact: Option<ArtifactRef>,
-                     result: Option<Value>,
-                     error: Option<ErrorBody>| {
-        events.push(Event {
-            execution_id: invocation.execution_id.clone(),
-            attempt_id: invocation.attempt_id.clone(),
-            sequence: events.len() as u64,
-            event_type: kind.into(),
-            done: None,
-            total: None,
-            message: None,
-            artifact,
-            result,
-            error,
-        })
-    };
-    match result {
-        Ok((refs, coverage)) => {
-            for r in &refs {
-                event("artifact", Some(r.clone()), None, None);
-            }
-            event(
-                "completed",
-                None,
-                Some(
-                    json!({"input_dependencies":invocation.request.input_artifacts,"output_refs":refs,"coverage":{"status":coverage},"implementation_provenance":{"adapter_id":"whisperbook-document","adapter_version":invocation.request.execution_profile.adapter_version,"execution_profile":invocation.request.execution_profile,"diagnostic":false},"quality_observations":[]}),
-                ),
-                None,
-            )
-        }
-        Err(e) => event(
-            if e.code == "cancelled" {
-                "cancelled"
-            } else {
-                "failed"
-            },
-            None,
-            None,
-            Some(ErrorBody {
-                code: e.code,
-                message: e.message,
-                retryable: false,
-            }),
+
+/// Advertise Contracts v2.0 capabilities with a single clean `default` profile.
+pub fn describe() -> Capabilities {
+    let ops = [
+        (
+            "document.capture",
+            vec![schema_v2("source_bytes")],
+            vec![schema_v2("source_bytes"), schema_v2("source_snapshot")],
         ),
+        (
+            "document.extract",
+            vec![schema_v2("source_snapshot"), schema_v2("source_bytes")],
+            vec![
+                schema_v2("cover_image"),
+                schema_v2("source_bytes"),
+                schema_v2("raw_book"),
+            ],
+        ),
+        (
+            "document.prepare",
+            vec![
+                schema_v2("raw_book"),
+                schema_v2("source_snapshot"),
+                schema_v2("source_bytes"),
+            ],
+            vec![schema_v2("reading_book")],
+        ),
+        (
+            "document.reconcile",
+            vec![
+                schema_v2("reading_book"),
+                schema_v2("raw_book"),
+                schema_v2("source_snapshot"),
+                schema_v2("source_bytes"),
+                schema_v2("corrections"),
+            ],
+            vec![schema_v2("reconciliation")],
+        ),
+    ];
+
+    let profile = default_profile();
+    let operations = ops
+        .into_iter()
+        .map(|(op_id, inputs, outputs)| OperationCapability {
+            operation_id: op_id.into(),
+            operation_versions: vec![OPERATION_VERSION],
+            input_schema_versions: inputs,
+            output_schema_versions: outputs,
+            features: FEATURES.iter().map(|s| (*s).to_owned()).collect(),
+            languages: LANGUAGES.iter().map(|s| (*s).to_owned()).collect(),
+            media_types: MEDIA_TYPES.iter().map(|s| (*s).to_owned()).collect(),
+            profiles: vec![profile.clone()],
+        })
+        .collect();
+
+    Capabilities {
+        wire_version: WIRE_VERSION.into(),
+        adapter_id: ADAPTER_ID.into(),
+        adapter_version: ADAPTER_VERSION.into(),
+        transport: Some(TransportKind::InProcess),
+        operations,
+        diagnostic: false,
     }
-    events
 }
-fn run(
-    i: &Invocation,
-    path: &Path,
-    control: &control::Control<'_>,
-) -> Result<(Vec<ArtifactRef>, String)> {
-    let r = &i.request;
-    if i.execution_id.is_empty() || i.attempt_id.is_empty() {
-        return Err(Error::invalid(
-            "execution and attempt identities must be nonempty",
+
+/// Core Contracts v2.0 execution handler shared by Rust API, CLI, and C ABI.
+pub fn handle_execution(ctx: &mut ExecutionContext<'_>) -> Result<()> {
+    ctx.cancel.check()?;
+    let req = &ctx.invocation.request;
+    if ctx.invocation.execution_id.is_empty() || ctx.invocation.attempt_id.is_empty() {
+        return Err(WireError::invalid_input(
+            "execution_id and attempt_id must be non-empty",
         ));
     }
-    if r.operation_version != 1 {
-        return Err(Error::new(
-            "unsupported_version",
-            "operation version must be 1",
-        ));
+    if req.operation_version != OPERATION_VERSION {
+        return Err(WireError::unsupported(format!(
+            "operation_version must be {OPERATION_VERSION}"
+        )));
     }
-    let p = &r.execution_profile;
-    if p.adapter_id != "whisperbook-document"
-        || !ENTRY_VERSIONS.contains(&p.adapter_version.as_str())
-        || !p.settings.is_empty()
-        || !p.model_assets.is_empty()
+    let profile = &req.execution_profile;
+    if profile.profile_id != "default"
+        || profile.adapter_id != ADAPTER_ID
+        || profile.adapter_version != ADAPTER_VERSION
+        || !profile.semantic_settings.is_empty()
+        || !profile.model_assets.is_empty()
     {
-        return Err(Error::new(
-            "unsupported_profile",
-            "profile adapter/version/settings/model assets unsupported",
+        return Err(WireError::unsupported(
+            "profile_id, adapter_id, adapter_version, semantic_settings, or model_assets unsupported",
         ));
     }
-    let honoured = entry_features(&r.operation_id, &p.adapter_version);
-    if r.required_features
+    if req
+        .required_features
         .iter()
-        .any(|f| !honoured.contains(&f.as_str()))
+        .any(|f| !FEATURES.contains(&f.as_str()))
     {
-        return Err(Error::new(
-            "unsupported_feature",
-            "required feature unsupported by the pinned profile entry",
-        ));
+        return Err(WireError::unsupported(format!(
+            "required feature is not supported by {ADAPTER_ID} {ADAPTER_VERSION}"
+        )));
     }
-    // An artifact version the reader does not advertise is unsupported, decided from the
-    // reference alone before any bytes are read.
-    for (field, schema) in input_fields(&r.operation_id) {
-        if let Some(reference) = r
-            .payload
-            .get(field)
-            .and_then(|v| serde_json::from_value::<ArtifactRef>(v.clone()).ok())
-            && !input_versions(&r.operation_id, schema).contains(&reference.schema_version)
-        {
-            return Err(Error::new(
-                "unsupported_version",
-                "artifact schema version is not advertised for this input",
+
+    // Enforce optional Invocation.limits on payload size & declared input sizes upfront.
+    if let Some(max_in) = ctx
+        .invocation
+        .limits
+        .as_ref()
+        .and_then(|l| l.max_input_bytes)
+    {
+        let payload_len = serde_json::to_vec(&req.payload)
+            .map(|v| v.len() as u64)
+            .unwrap_or(u64::MAX);
+        if payload_len > max_in || req.input_artifacts.iter().any(|r| r.byte_length > max_in) {
+            return Err(WireError::resource_exhausted(
+                "invocation exceeds limits.max_input_bytes",
             ));
         }
     }
-    let store = store::Store::new(path, &r.input_artifacts);
-    // Validate every grant, including unused and transitive declared bytes, before execution.
-    for grant in &r.input_artifacts {
-        store.read(grant)?;
+
+    // Validate structural format of declared input grants without unnecessary disk reads.
+    for grant in &req.input_artifacts {
+        grant.validate_format()?;
     }
-    let refs = match r.operation_id.as_str() {
+
+    let output = match req.operation_id.as_str() {
         "document.capture" => {
-            let p: Capture = serde_json::from_value(r.payload.clone())?;
+            let p: CapturePayload = serde_json::from_value(req.payload.clone())?;
             let bytes = match (p.content_utf8, p.content_artifact) {
                 (Some(s), None) => s.into_bytes(),
                 (None, Some(a)) => {
                     if a.schema_id != "whisperbook.source_bytes" {
-                        return Err(Error::invalid(
+                        return Err(WireError::invalid_input(
                             "capture artifact must be whisperbook.source_bytes",
                         ));
                     }
-                    if a.media_type != p.media_type {
-                        return Err(Error::invalid("capture media type mismatch"));
+                    if a.schema_version != ARTIFACT_SCHEMA_VERSION {
+                        return Err(WireError::unsupported(
+                            "capture content_artifact schema_version must be 2",
+                        ));
                     }
-                    store.read(&a)?
+                    if a.media_type != p.media_type {
+                        return Err(WireError::invalid_input("capture media_type mismatch"));
+                    }
+                    ctx.store.read_bytes(&a)?.as_ref().clone()
                 }
                 _ => {
-                    return Err(Error::invalid(
-                        "capture requires exactly one of content_utf8/content_artifact",
+                    return Err(WireError::invalid_input(
+                        "capture requires exactly one of content_utf8 or content_artifact",
                     ));
                 }
             };
-            document::capture(&store, &bytes, &p.media_type, &p.source_name, &p.language)?
+            document::capture_detailed(
+                &ctx.store,
+                &bytes,
+                &p.media_type,
+                &p.source_name,
+                &p.language,
+            )?
         }
         "document.extract" => {
-            let p: Extract = serde_json::from_value(r.payload.clone())?;
-            let options = document::ExtractOptions {
-                line_layout: !BEFORE_LINE_LAYOUT
-                    .contains(&r.execution_profile.adapter_version.as_str()),
+            let p: ExtractPayload = serde_json::from_value(req.payload.clone())?;
+            let emitter = &mut ctx.emitter;
+            let mut progress_cb = |prog: extract::Progress| {
+                let msg = format!(
+                    "PDF text extraction: {} / {} pages; {} UTF-8 bytes; batch {} pages / {} bytes",
+                    prog.completed_pages,
+                    prog.total_pages,
+                    prog.extracted_bytes,
+                    prog.batch_pages,
+                    prog.batch_bytes
+                );
+                let _ = emitter.progress(
+                    prog.completed_pages as u64,
+                    prog.total_pages as u64,
+                    Some(msg),
+                );
             };
-            document::extract_book_with(&store, &p.source_snapshot, options, control)?
+            document::extract_book_detailed(
+                &ctx.store,
+                &p.source_snapshot,
+                &ctx.cancel,
+                &mut progress_cb,
+            )?
         }
         "document.prepare" => {
-            let p: Prepare = serde_json::from_value(r.payload.clone())?;
-            let block_language = r
-                .required_features
-                .iter()
-                .any(|f| f == BLOCK_LANGUAGE_FEATURE);
-            let options = document::PrepareOptions {
-                block_language,
-                ascii_dash_dialogue: r.execution_profile.adapter_version != PRIOR_ADAPTER_VERSION,
-                join_wrapped_lines: r.execution_profile.adapter_version != PRIOR_ADAPTER_VERSION,
-                title_line: !BEFORE_TITLE_LINE
-                    .contains(&r.execution_profile.adapter_version.as_str()),
-                repeated_chapter_headings: !BEFORE_REPEATED_HEADINGS
-                    .contains(&r.execution_profile.adapter_version.as_str()),
-                nearby_running_lines: !BEFORE_NEARBY_RUNNING_LINES
-                    .contains(&r.execution_profile.adapter_version.as_str()),
-                layout_lines: !BEFORE_LINE_LAYOUT
-                    .contains(&r.execution_profile.adapter_version.as_str()),
-            };
-            vec![document::prepare_with_control(
-                &store,
-                &p.raw_book,
-                &p.language,
-                options,
-                control,
-            )?]
+            let p: PreparePayload = serde_json::from_value(req.payload.clone())?;
+            document::prepare_detailed(&ctx.store, &p.raw_book, &p.language, &ctx.cancel)?
         }
         "document.reconcile" => {
-            let p: Reconcile = serde_json::from_value(r.payload.clone())?;
-            vec![reconcile::reconcile(
-                &store,
+            let p: ReconcilePayload = serde_json::from_value(req.payload.clone())?;
+            reconcile::reconcile_detailed(
+                &ctx.store,
                 &p.reading_book,
                 &p.corrections,
                 p.previous_reading_book.as_ref(),
-            )?]
+                &ctx.cancel,
+            )?
         }
         _ => {
-            return Err(Error::new(
-                "unsupported_operation",
-                "operation is not implemented",
-            ));
+            return Err(WireError::unsupported("operation is not implemented"));
         }
     };
-    let primary = refs.last().unwrap();
-    let coverage = if matches!(
-        r.operation_id.as_str(),
-        "document.extract" | "document.prepare"
-    ) {
-        // Output is newly authored, so access it through an explicit temporary output grant.
-        let output_store = store::Store::new(path, &refs);
-        let v: Value = serde_json::from_slice(&output_store.read(primary)?)?;
-        v["coverage"]["status"]
-            .as_str()
-            .unwrap_or("partial")
-            .to_owned()
-    } else {
-        "complete".into()
-    };
-    Ok((refs, coverage))
-}
-pub fn execute_json(input: &str, path: impl AsRef<Path>) -> Result<String> {
-    if input.len() > store::MAX_BYTES {
-        return Err(Error::limit("invocation exceeds limit"));
+
+    ctx.cancel.check()?;
+    for r in &output.refs {
+        ctx.emitter.artifact(r.clone())?;
     }
-    let i: Invocation = serde_json::from_value(strict_json::parse(input)?)?;
+    ctx.emitter.completed(ExecutionResult {
+        input_dependencies: req.input_artifacts.clone(),
+        output_refs: output.refs,
+        coverage: output.coverage,
+        implementation_provenance: Provenance {
+            adapter_id: ADAPTER_ID.into(),
+            adapter_version: ADAPTER_VERSION.into(),
+            execution_profile: profile.to_semantic(),
+            diagnostic: false,
+        },
+        quality_observations: output.observations,
+    })?;
+    Ok(())
+}
+
+/// Execute one Contracts v2.0 [`Invocation`] synchronously in Rust and return all emitted events.
+pub fn execute(invocation: &Invocation, store_path: impl AsRef<Path>) -> Vec<Event> {
+    let cancel = whisperbook_wire::CancellationToken::from_limits(invocation.limits.as_ref());
+    execute_with_cancel(invocation, store_path, cancel)
+}
+
+/// Execute one Contracts v2.0 [`Invocation`] with an explicit [`whisperbook_wire::CancellationToken`].
+pub fn execute_with_cancel(
+    invocation: &Invocation,
+    store_path: impl AsRef<Path>,
+    cancel: whisperbook_wire::CancellationToken,
+) -> Vec<Event> {
+    let mut sink = CollectingSink::new();
+    let limits = StoreLimits::from_invocation_limits(invocation.limits.as_ref());
+    let store = Store::granted(store_path, &invocation.request.input_artifacts, limits);
+    let exec_id = invocation.execution_id.clone();
+    let attempt_id = invocation.attempt_id.clone();
+    let mut ctx = ExecutionContext {
+        invocation: invocation.clone(),
+        store,
+        cancel,
+        emitter: EventEmitter::new(&mut sink, exec_id, attempt_id),
+    };
+    let res = match ctx.cancel.check() {
+        Ok(()) => handle_execution(&mut ctx),
+        Err(err) => Err(err),
+    };
+    match res {
+        Ok(()) => {
+            if !ctx.emitter.has_terminal() {
+                let err = WireError::unavailable("handler returned without terminal event");
+                let _ = ctx.emitter.failed(&err);
+            }
+        }
+        Err(err) => {
+            if !ctx.emitter.has_terminal() {
+                let _ = ctx.emitter.terminal_error(&err);
+            }
+        }
+    }
+    sink.into_events()
+}
+
+/// Parse an invocation strictly from JSON and execute it, returning NDJSON events.
+pub fn execute_json(input: &str, path: impl AsRef<Path>) -> Result<String> {
+    if input.len() > DEFAULT_MAX_JSON_BYTES {
+        return Err(WireError::resource_exhausted("invocation exceeds limit"));
+    }
+    let invocation: Invocation = from_str_strict(input)?;
     let mut output = String::new();
-    for e in execute(&i, path) {
+    for e in execute(&invocation, path) {
         output.push_str(&serde_json::to_string(&e)?);
         output.push('\n');
     }
     Ok(output)
 }
-/// C adapter. Both arguments must be valid, NUL-terminated UTF-8 strings.
-/// Returned memory belongs to this library and must be released with `wb_document_free`.
+
+/// Uniform Contracts v2.0 C ABI: return canonical Capabilities JSON. Free with `wb_document_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn wb_document_describe() -> *mut c_char {
+    let json = std::panic::catch_unwind(|| {
+        canonical_bytes(&describe(), DEFAULT_MAX_JSON_BYTES)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_else(|| "{}".into())
+    })
+    .unwrap_or_else(|_| "{}".into());
+    into_c_string(json)
+}
+
+/// Uniform Contracts v2.0 C ABI: execute synchronously, returning a JSON array of Events.
+///
 /// # Safety
-/// Callers must supply valid pointers for the duration of the call.
+/// `invocation_json` and `store_path` must be valid NUL-terminated UTF-8 strings (or NULL).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wb_document_call(
-    store_path: *const std::ffi::c_char,
-    invocation_json: *const std::ffi::c_char,
-) -> *mut std::ffi::c_char {
-    let result = std::panic::catch_unwind(|| {
-        if store_path.is_null() || invocation_json.is_null() {
-            return Err(Error::invalid("null C argument"));
-        }
-        // SAFETY: the caller promises valid NUL-terminated argument strings.
-        let path = unsafe { std::ffi::CStr::from_ptr(store_path) }
-            .to_str()
-            .map_err(|_| Error::invalid("path is not UTF-8"))?;
-        // SAFETY: same precondition as above.
-        let input = unsafe { std::ffi::CStr::from_ptr(invocation_json) }
-            .to_str()
-            .map_err(|_| Error::invalid("invocation is not UTF-8"))?;
-        execute_json(input, path)
-    });
-    let output=match result{Ok(Ok(s))=>s,Ok(Err(e))=>format!("{}\n",json!({"error":{"code":e.code,"message":e.message,"retryable":false}})),Err(_)=>"{\"error\":{\"code\":\"internal_error\",\"message\":\"processor panic\",\"retryable\":false}}\n".into()};
-    std::ffi::CString::new(output).unwrap().into_raw()
+    invocation_json: *const c_char,
+    store_path: *const c_char,
+) -> *mut c_char {
+    // SAFETY: Delegated to `whisperbook_wire::cabi::run_cabi_call` with identical preconditions.
+    unsafe { run_cabi_call(invocation_json, store_path, handle_execution) }
 }
-/// Optional synchronous host callbacks. Event bytes are borrowed without a trailing
-/// newline; only progress is delivered. Returning nonzero from cancellation stops
-/// cooperatively. Callbacks must not unwind and pointers are never retained.
-pub type DocumentEventCallback =
-    unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, usize);
-pub type DocumentCancelCallback = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+
+/// Uniform Contracts v2.0 C ABI: stream events live via `event_cb` and poll `cancel_cb`.
+///
 /// # Safety
-/// Arguments have the same requirements as `wb_document_call`. User data and
-/// callbacks must remain valid until return; callbacks must not unwind.
+/// Pointers and callbacks must remain valid for the duration of the synchronous call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wb_document_call_with_events(
-    store_path: *const std::ffi::c_char,
-    invocation_json: *const std::ffi::c_char,
-    on_event: Option<DocumentEventCallback>,
-    is_cancelled: Option<DocumentCancelCallback>,
-    user: *mut std::ffi::c_void,
-) -> *mut std::ffi::c_char {
-    let result = std::panic::catch_unwind(|| -> Result<String> {
-        if store_path.is_null() || invocation_json.is_null() {
-            return Err(Error::invalid("null C argument"));
-        }
-        // SAFETY: caller supplies valid NUL-terminated buffers for this call.
-        let path = unsafe { std::ffi::CStr::from_ptr(store_path) }
-            .to_str()
-            .map_err(|_| Error::invalid("path is not UTF-8"))?;
-        // SAFETY: same caller guarantee as store_path.
-        let input = unsafe { std::ffi::CStr::from_ptr(invocation_json) }
-            .to_str()
-            .map_err(|_| Error::invalid("invocation is not UTF-8"))?;
-        if input.len() > store::MAX_BYTES {
-            return Err(Error::limit("invocation exceeds limit"));
-        }
-        let invocation: Invocation = serde_json::from_value(strict_json::parse(input)?)?;
-        let cancelled = || {
-            is_cancelled.is_some_and(|callback| {
-                // SAFETY: callback/user validity and no-unwind are caller requirements.
-                unsafe { callback(user) != 0 }
-            })
-        };
-        let progress = |event: &Event| {
-            if let Some(callback) = on_event
-                && let Ok(bytes) = serde_json::to_vec(event)
-            {
-                // SAFETY: bytes live for this synchronous callback only.
-                unsafe { callback(user, bytes.as_ptr().cast(), bytes.len()) };
-            }
-        };
-        let events = execute_with_callbacks(
-            &invocation,
-            &ExecutionContext::new(path),
-            &cancelled,
-            &progress,
-        );
-        let mut output = String::new();
-        for event in events {
-            output.push_str(&serde_json::to_string(&event)?);
-            output.push('\n');
-        }
-        Ok(output)
-    });
-    let output = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => format!("{}\n",json!({"error":{"code":error.code,"message":error.message,"retryable":false}})),
-        Err(_) => "{\"error\":{\"code\":\"internal_error\",\"message\":\"processor panic\",\"retryable\":false}}\n".into(),
-    };
-    std::ffi::CString::new(output).unwrap().into_raw()
+    invocation_json: *const c_char,
+    store_path: *const c_char,
+    event_cb: Option<WbEventCallback>,
+    cancel_cb: Option<WbCancelCallback>,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    // SAFETY: Delegated to `whisperbook_wire::cabi::run_cabi_call_with_events`.
+    unsafe {
+        run_cabi_call_with_events(
+            invocation_json,
+            store_path,
+            event_cb,
+            cancel_cb,
+            user_data,
+            handle_execution,
+        )
+    }
 }
-/// Release exactly one pointer returned by either document C entry point.
+
+/// Release a string previously returned by any `wb_document_*` C ABI function.
+///
 /// # Safety
-/// Pointer must be null or an unreleased library-owned return pointer.
+/// `ptr` must be null or a pointer previously returned by this library and not yet freed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wb_document_free(ptr: *mut std::ffi::c_char) {
-    if !ptr.is_null() {
-        // SAFETY: caller promises this allocation originated from `into_raw` above.
-        drop(unsafe { std::ffi::CString::from_raw(ptr) });
+pub unsafe extern "C" fn wb_document_free(ptr: *mut c_char) {
+    // SAFETY: Delegated to `whisperbook_wire::cabi::free_c_string`.
+    unsafe { free_c_string(ptr) }
+}
+
+pub use cabi::ExecutionContext as WireExecutionContext;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use whisperbook_wire::{ErrorCode, ExecutionProfile, Request};
+
+    #[test]
+    fn rejects_unknown_execution_profile_id() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_id in ["", "custom", "DEFAULT"] {
+            let invocation = Invocation {
+                execution_id: "e".into(),
+                attempt_id: "a".into(),
+                request: Request {
+                    operation_id: "document.capture".into(),
+                    operation_version: OPERATION_VERSION,
+                    payload: json!({
+                        "content_utf8": "Hello.",
+                        "media_type": "text/plain",
+                        "source_name": "fixture",
+                        "language": "en"
+                    }),
+                    input_artifacts: vec![],
+                    required_features: vec![],
+                    execution_profile: ExecutionProfile {
+                        profile_id: bad_id.into(),
+                        adapter_id: ADAPTER_ID.into(),
+                        adapter_version: ADAPTER_VERSION.into(),
+                        model_assets: vec![],
+                        semantic_settings: Map::new(),
+                        runtime_hints: None,
+                    },
+                },
+                limits: None,
+            };
+            let events = execute(&invocation, dir.path());
+            match events.last().unwrap() {
+                Event::Failed { error, .. } => {
+                    assert_eq!(error.code, ErrorCode::Unsupported, "profile_id={bad_id:?}");
+                }
+                other => panic!("expected Failed for {bad_id:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cabi_describe_returns_valid_v2_capabilities() {
+        let ptr = wb_document_describe();
+        assert!(!ptr.is_null());
+        // SAFETY: `wb_document_describe` returns a valid NUL-terminated UTF-8 string.
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // SAFETY: Freeing library allocation once.
+        unsafe { wb_document_free(ptr) };
+        let caps: Capabilities = serde_json::from_str(&text).unwrap();
+        assert_eq!(caps.wire_version, WIRE_VERSION);
+        assert_eq!(caps.adapter_id, ADAPTER_ID);
+        assert_eq!(caps.adapter_version, ADAPTER_VERSION);
+        assert_eq!(caps.operations.len(), 4);
     }
 }
